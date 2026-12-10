@@ -317,6 +317,28 @@ def _slim_results(results: Any) -> list[dict]:
     return out
 
 
+def _error_line(exc: BaseException) -> str:
+    """One readable line for the status file, not a Cloudflare JSON body.
+
+    `502 Error 502: Bad gateway` tells a person what happened; the full body stays in
+    the log, where a maintainer can read it.
+    """
+    status = getattr(exc, "status", None)
+    body = str(getattr(exc, "body", "") or "")
+    title = ""
+    if body.startswith("{"):
+        try:
+            data = json.loads(body)
+            if isinstance(data, dict):
+                title = str(data.get("title") or data.get("error") or data.get("detail") or "")
+        except ValueError:
+            pass
+    line = (title or str(getattr(exc, "message", exc))).strip().splitlines()[0][:160]
+    if status and str(status) not in line:
+        line = f"{status} {line}"
+    return line or "Talvan did not answer"
+
+
 # --------------------------------------------------------------------------- status
 
 class Status:
@@ -349,6 +371,7 @@ class Status:
             "last_heartbeat_at": None,
             "last_progress": None,
             "last_error": None,
+            "consecutive_errors": 0,
             "session_state": None,
             "turns": 0,
             "steps": 0,
@@ -368,6 +391,7 @@ class Status:
     def begin_run(self, run: str, *, session: Optional[str] = None,
                   task: Optional[str] = None, agent: Optional[str] = None) -> None:
         with self._lock:
+            self.data["consecutive_errors"] = 0
             active = [r for r in self.data.get("active", []) if r.get("run") != run]
             active.append({"run": run, "session": session, "task": task, "agent": agent,
                            "state": "working", "started_at": now_iso(),
@@ -413,11 +437,36 @@ class Status:
                 self.data["state"] = "idle"
             self._touch()
 
+    def clear_error(self) -> None:
+        """A successful call proves the API is reachable: stop showing an old failure.
+
+        A 502 from the edge is a blip; it must not leave a healthy seat painted red
+        until someone restarts it. The full body stays in the log.
+        """
+        with self._lock:
+            self.data["consecutive_errors"] = 0
+            if self.data.get("state") == "error":
+                self.data["state"] = "idle"
+            self.data["last_error"] = None
+            self._touch()
+
+    def error(self, line: str, *, threshold: int = 1) -> None:
+        """Count a failure; only show it once `threshold` in a row have failed."""
+        with self._lock:
+            failures = int(self.data.get("consecutive_errors") or 0) + 1
+            self.data["consecutive_errors"] = failures
+            if failures >= threshold:
+                self.data["state"] = "error"
+                self.data["last_error"] = line
+            self._touch()
+
     def mark_idle(self) -> None:
         with self._lock:
+            self.data["consecutive_errors"] = 0
+            self.data["last_error"] = None
             if self.data.get("active"):
                 self.data["state"] = "working"
-            elif self.data.get("state") not in ("paused", "refused", "error"):
+            elif self.data.get("state") not in ("paused", "refused", "stopped"):
                 self.data.update(state="idle", run=None, session=None, task=None, agent=None)
             self._touch()
 
@@ -1068,15 +1117,15 @@ class Seat:
                     return 0
                 except Transient as exc:
                     self._slots.release()
-                    log.warning("long-poll failed (%s); retrying in %ds", exc.message, backoff)
-                    self.status.set(state="error", last_error=exc.message)
+                    log.warning("long-poll failed (%s); retrying in %ds", _error_line(exc), backoff)
+                    self.status.error(_error_line(exc), threshold=3)
                     self.stop_event.wait(backoff)
                     backoff = min(30, backoff * 2)
                     continue
                 except TalvanError as exc:
                     self._slots.release()
-                    log.error("long-poll refused: %s", exc.message)
-                    self.status.set(state="error", last_error=exc.message)
+                    log.error("long-poll refused: %s", _error_line(exc))
+                    self.status.error(_error_line(exc), threshold=1)
                     self.stop_event.wait(30)
                     continue
                 backoff = 1
@@ -1091,6 +1140,7 @@ class Seat:
                     log.warning("a wake without a run; ignoring")
                     continue
                 log.info("claimed %s: %s", run, task[:200])
+                self.status.clear_error()
                 self._spawn(run)  # the slot passes to the run's thread
         finally:
             self.stop_event.set()
@@ -1135,9 +1185,11 @@ class Seat:
                 wake = self.client.work(self.settings.wait_seconds)
             except (Paused, Refused, TalvanError) as exc:
                 self._slots.release()
-                log.error("could not claim a wake: %s", getattr(exc, "message", exc))
+                log.error("could not claim a wake: %s", _error_line(exc))
                 if isinstance(exc, Refused):
                     self.refuse(exc)
+                elif not isinstance(exc, Paused):
+                    self.status.error(_error_line(exc), threshold=1)
                 return 0
             if not wake:
                 self._slots.release()

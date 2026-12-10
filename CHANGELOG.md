@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.1 — 2026-12-11
+
+A bad gateway no longer leaves a healthy seat showing `error`.
+
+- The status used to go to `error` on the first failed long-poll, and `mark_idle`
+  refused to clear that state, so one Cloudflare 502 (the edge does this every so
+  often while the origin restarts) painted the seat red until a restart. Now a
+  transient failure is counted and only shown after three in a row, and any
+  successful poll — an empty one or a wake — clears the state and the message at
+  once.
+- `last_error` holds one readable line (`Error 502: Bad gateway`), not the whole
+  Cloudflare JSON body; the body stays in the log.
+- `TalvanError.message` prefers a JSON body's `title`/`detail` when it has no
+  `error`, so other log lines get the same treatment.
+- Tests: 106 (74 under unittest), including a mock 502 followed by a clean poll.
+
 ## 0.3.0 — 2026-12-10
 
 Concurrent runs, with the owner and release gates inside each one. This is the
