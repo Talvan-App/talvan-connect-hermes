@@ -27,8 +27,8 @@ On macOS with several Pythons: `make check PY=python3.14`.
 5. Squash merge. The PR body is the changelog draft: say what changed and what
    you ran.
 
-A one-line docs fix can go straight to `main` if `ci-ok` stays green. Anything
-that changes behaviour gets a PR, including a change by an agent.
+`main` requires `ci-ok`, so everything goes through a PR, including a one-line docs
+fix and a change by an agent. It is one click and it keeps `main` releasable.
 
 ## The settings contract
 
