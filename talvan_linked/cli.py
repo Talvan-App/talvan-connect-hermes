@@ -129,10 +129,17 @@ def _status() -> int:
     state = data.get("state") or "?"
     print(f"Talvan seat: {state}" + ("" if alive else " (process not running)"))
     for key in ("pid", "agent", "task", "run", "session", "last_wake_at", "last_step_at",
-                "last_heartbeat_at", "turns", "steps", "heartbeats", "token_source", "api_base"):
+                "last_heartbeat_at", "concurrency", "turns", "steps", "heartbeats",
+                "token_source", "api_base"):
         value = data.get(key)
         if value not in (None, "", 0):
             print(f"  {key:18} {value}")
+    active = data.get("active") or []
+    if len(active) > 1:
+        print(f"  active runs        {len(active)}")
+        for row in active:
+            task = str(row.get("task") or "")[:64]
+            print(f"    {(row.get('run') or '?'):18} {task}")
     if data.get("last_error"):
         print(f"  last_error         {data['last_error']}")
     settings = load_settings()

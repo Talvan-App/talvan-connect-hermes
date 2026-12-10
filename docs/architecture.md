@@ -34,7 +34,7 @@ is what a person sees on the approval card.
 | --- | --- | --- |
 | `config.py` | `DEFAULTS`, env overrides, `Settings` | one place a setting is born; the manifest and README are checked against it |
 | `protocol.py` | the HTTP client and error classes | the server contract in one file, no retries hidden in call sites |
-| `supervisor.py` | `Status`, `Heartbeat`, `Seat`, the run loop | the only place that decides what runs and when |
+| `supervisor.py` | `Status`, `Heartbeat`, `Seat`, the slot pool | the only place that decides what runs and when |
 | `hermes_turn.py` | spawn `hermes chat`, parse its stream | the turn is a subprocess with timers, not a library call; its failure modes are its own |
 | `prompt.py` | build the brief, parse the answer | the prompt is the product surface the model sees; tests pin its phrases |
 | `release.py` | the disclosure decision (`send`/`summarise`/`hold`/`deflect`) | a pure function, deliberately small, shared by the seat and the brief |
@@ -87,19 +87,24 @@ There is no version negotiation. The client tolerates missing optional fields
 and treats unknown result shapes as opaque; a change that needs more than that
 is a MINOR release with a `requires_hermes`-style note in the CHANGELOG.
 
-## Two supervisors, one implementation (ENG-79)
+## Concurrency
 
-There are two designs in the wild:
+`concurrency` (default 4) is the number of slots. A slot is one run, one thread and one
+heartbeat; the poll loop only claims a wake when a slot is free, so the seat never takes
+more work than it can drive. Claims are serialised in the poll loop (one `/work` at a
+time); the turns are not. Each run's owner gate, release gate and draft live inside its
+own thread, so a guest ask is gated identically whether one run or four are live.
 
-- **this repository** — one long-poll, one run at a time, with the owner gate,
-  the release gate, drafts, receipts and 91 tests;
-- **`plugins/talvan-linked-seat` in mono** (until ENG-79) — a Worker per
-  concurrent run, one long-poll each, no owner or release gate.
+`--once` is one claim: it drives whatever a previous process left open, then at most one
+wake, and exits.
 
-The target is the first design with the second's concurrency: a seat that can
-drive N runs at once, where each worker holds the gates for its own run. The
-mono copy is deleted in the release that lands that (0.3.0). The decision and
-its consequences are recorded in
+## One implementation (ENG-79)
+
+0.2.0 was serial and carried the owner and release gates. A second copy in Talvan's
+monorepo had a parallel worker pool and no gates. Neither could be deleted while the other
+had something it lacked. 0.3.0 merged them here: the parallel slots above, with the gates
+inside each run. The mono copy is deleted in the same change; mono keeps the wire contract
+(`docs/ai-agents-linked-runtime.md`). The decision and its consequences are recorded in
 [`docs/decisions/0001-one-seat-implementation.md`](decisions/0001-one-seat-implementation.md).
 
 ## Failure handling, by symptom
@@ -110,6 +115,7 @@ its consequences are recorded in
 | turn over the hard ceiling | `turn_timeout_seconds` |
 | gateway restart mid-turn | the run is given back; the next wake re-attaches and resumes at the last committed step |
 | second supervisor starts | `flock` makes it wait; `status` shows the holder |
+| two runs at once | each thread owns its status entry and heartbeat; `status` lists `active` runs |
 | token revoked | `protocol` classifies 401/403, the seat parks loudly instead of spinning |
 | seat paused in Talvan | `403 agent_paused`, wait 60 s, keep the process |
 | crash | `GET /runs` on start re-attaches open runs |

@@ -16,7 +16,9 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
+started_at = time.time()
 argv = sys.argv[1:]
 prompt = ""
 if "--query-file" in argv:
@@ -61,6 +63,19 @@ if fail_source:
 
 emit({"type": "system", "subtype": "init", "model": "fake", "session_id": "s"})
 
+# A test can make every turn wait for N turns to be running. A serial seat never
+# reaches the count before the timeout; a parallel one releases them together.
+barrier = int(os.environ.get("TALVAN_FAKE_BARRIER") or 0)
+if barrier:
+    directory = Path(os.environ.get("TALVAN_FAKE_BARRIER_DIR") or ".")
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"turn-{os.getpid()}-{time.time_ns()}").write_text("1", encoding="utf-8")
+    deadline = time.time() + float(os.environ.get("TALVAN_FAKE_BARRIER_TIMEOUT") or 5)
+    while time.time() < deadline:
+        if len(list(directory.glob("turn-*"))) >= barrier:
+            break
+        time.sleep(0.02)
+
 tools = os.environ.get("TALVAN_FAKE_TOOLS")
 if tools:
     for tool in json.loads(tools):
@@ -84,3 +99,9 @@ else:
 
 emit({"type": "result", "session_id": "local-fake", "exit_code": 0, "text": answer,
       "tokens": {"input": 1, "output": 1, "total": 2}, "duration_ms": 1})
+
+times_path = os.environ.get("TALVAN_FAKE_TIMES")
+if times_path:
+    with open(times_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"start": started_at, "end": time.time(),
+                             "pid": os.getpid()}) + "\n")

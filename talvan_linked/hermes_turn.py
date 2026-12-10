@@ -120,6 +120,10 @@ def rename_session(session_id: str, title: str, timeout: float = 20.0) -> bool:
     """Give a turn's session a readable name. Best effort: a title is never worth failing a run."""
     if not session_id or not title:
         return False
+    if os.environ.get("TALVAN_TURN_CMD"):
+        # The turn command is a test stub, not a Hermes install; renaming is not part of
+        # what the stub proves, and running it here would invoke the stub a second time.
+        return False
     env = dict(os.environ)
     env["HERMES_HOME"] = env.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
     try:

@@ -3,11 +3,12 @@
 Run a **Talvan agent seat** on your machine. Talvan keeps the work and the
 record; this machine does the thinking.
 
-The plugin holds one outbound long-poll for work, renews the run's lease every
-25 seconds, and for each wake runs an ordinary [Hermes](https://hermes-agent.nousresearch.com)
-turn — your tools, your memory, your model — then posts the answer back as the
-next step. Talvan still runs every tool call itself, as the person who asked, at
-their levels. There is no second tool runner here and no one else's credential.
+The plugin drives up to `concurrency` runs at once: each slot holds its own
+outbound long-poll for work, renews that run's lease every 25 seconds, and for
+each wake runs an ordinary [Hermes](https://hermes-agent.nousresearch.com) turn —
+your tools, your memory, your model — then posts the answer back as the next
+step. Talvan still runs every tool call itself, as the person who asked, at their
+levels. There is no second tool runner here and no one else's credential.
 
 ```
 POST /v1/ai-agent-runtime/work {wait_seconds:25}   → 200 {run, wake} | 204
@@ -218,6 +219,7 @@ Secrets go to the profile's `.env`, never `config.yaml`.
 | `turn_idle_seconds` | 180 | stop a turn after this long with no stream event |
 | `turn_first_event_seconds` | 600 | how long a cold model load may take to send its first event |
 | `max_steps_per_wake` | 12 | safety stop for a wake that keeps asking for actions |
+| `concurrency` | 4 | runs driven at once; each holds its own long-poll and heartbeat |
 | `model` / `provider` | empty | empty inherits the profile's default |
 | `toolsets` | empty | `-t` for the turn |
 | `cwd` | empty | `--in` for the turn |
@@ -234,7 +236,7 @@ Secrets go to the profile's `.env`, never `config.yaml`.
 
 Environment overrides: `TALVAN_API_BASE`, `TALVAN_WAIT_SECONDS`,
 `TALVAN_HEARTBEAT_SECONDS`, `TALVAN_TURN_TIMEOUT`, `TALVAN_TURN_IDLE`,
-`TALVAN_TURN_FIRST_EVENT`, `TALVAN_MAX_STEPS`, `TALVAN_TURN_MODEL`,
+`TALVAN_TURN_FIRST_EVENT`, `TALVAN_MAX_STEPS`, `TALVAN_CONCURRENCY`, `TALVAN_TURN_MODEL`,
 `TALVAN_TURN_PROVIDER`, `TALVAN_TURN_TOOLSETS`, `TALVAN_TURN_CWD`,
 `TALVAN_PERSONAL_AGENT`, `TALVAN_OWNER_ID`, `TALVAN_OWNER_NAMES`,
 `TALVAN_OWNER_DISPLAY_NAME`, `TALVAN_LABELS_DB`, `TALVAN_RELEASE_MODE`,
@@ -266,7 +268,8 @@ through the credential route.
 
 | Concern | How |
 | --- | --- |
-| One long-poll only | `flock` on `plugin-data/talvan-linked-seat/supervisor.lock`; a second supervisor waits for the holder instead of splitting work |
+| One supervisor only | `flock` on `plugin-data/talvan-linked-seat/supervisor.lock`; a second supervisor waits for the holder instead of splitting work |
+| Several runs at once | `concurrency` slots (default 4); each holds its own long-poll, heartbeat and turn, so one long turn never delays a claim in another |
 | Lease | heartbeat every 25 s; Talvan's lease is 90 s, the claim 30 s |
 | A long turn | the heartbeat carries `progress` (`elapsed_seconds`, `calls`, `files`), so the run page shows `7m 12s · 84 calls · 3 files` while the model works |
 | Silence | a turn is stopped after `turn_idle_seconds` with no stream event, or `turn_first_event_seconds` to the first; `turn_timeout_seconds` is only the hard ceiling |
@@ -281,8 +284,8 @@ through the credential route.
 ## Tests
 
 ```bash
-python -m unittest discover -s tests    # 59 tests (one module needs pytest and is skipped)
-python -m pytest -q                     # 91 tests
+python -m unittest discover -s tests    # 67 tests (one module needs pytest and is skipped)
+python -m pytest -q                     # 99 tests
 ```
 
 No network and no model: `tests/mock_talvan.py` implements the routes with the
@@ -293,8 +296,10 @@ tests cover: a text answer posted as the next step, an action asked for with a
 turn, progress on the heartbeat, a turn stopped for silence (with what it wrote
 posted) and a turn left alone while it keeps talking, the hard ceiling,
 re-attach to an open run, a refused token parking the seat, a second supervisor
-not double-polling, the owner gate, guest wakes, the release table, drafts, the
-receipt, and manifest/settings parity.
+not double-polling, two runs driven at the same time in separate slots (with a
+turn-time file proving they overlapped), a serial seat keeping them in order, the
+owner gate, guest wakes, the release table, drafts, the receipt, and
+manifest/settings parity.
 
 ## Security
 

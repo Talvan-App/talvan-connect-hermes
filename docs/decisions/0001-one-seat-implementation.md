@@ -1,6 +1,6 @@
 # 0001 — One seat implementation
 
-- Status: accepted, 2026-12-10
+- Status: accepted 2026-12-10, implemented in 0.3.0
 - Supersedes: the in-tree copy at `Talvan-App/mono/plugins/talvan-linked-seat`
 - Tracking: ENG-79
 
@@ -46,10 +46,10 @@ published artifact is what users install; it must be the code with the tests.
 
 - One release (0.3.0) carries a visible performance change (concurrent runs) and
   the same safety guarantees; the CHANGELOG says so in those words.
-- The settings contract grows only if the worker design needs it (`max_runs`,
-  maybe); it is declared in all three places in the same commit.
+- The settings contract grows only if the worker design needs it (`concurrency`, 1-32);
+  it is declared in all three places in the same commit.
 - Mono loses an implementation and keeps the contract document
   (`docs/ai-agents-linked-runtime.md`), which is where server-shaped changes
   belong.
-- Until 0.3.0 lands, mono's copy stays as the concurrent reference and must not
-  be installed by anyone; the README and mono docs point at this repository.
+- The mono copy is deleted in the change that releases 0.3.0; its history stays
+  reachable, and no doc points at the in-tree path.

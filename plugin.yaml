@@ -1,8 +1,8 @@
 name: talvan-linked-seat
-version: "0.2.0"
+version: "0.3.0"
 label: Talvan Connect
 manifest_version: 2
-description: Run a Talvan agent seat on this machine — one outbound long-poll, a 25 s heartbeat, and a real Hermes turn per wake. Talvan keeps the work and the record; this Mac does the thinking.
+description: Run a Talvan agent seat on this machine — one outbound long-poll and a 25 s heartbeat per concurrent run, and a real Hermes turn per wake. Talvan keeps the work and the record; this machine does the thinking.
 author: Nathan Maxwell
 kind: standalone
 license: MIT
@@ -54,8 +54,13 @@ config_schema:
   max_steps_per_wake:
     type: int
     default: 12
-    label: Steps per wake
-    description: "Safety stop for a wake that keeps asking for Talvan actions."
+    label: Max steps per wake
+    description: "Safety stop for a wake that keeps asking Talvan to act."
+  concurrency:
+    type: int
+    default: 4
+    label: Concurrent runs
+    description: "How many runs this seat drives at once (1-32). Each slot holds its own long-poll and its own heartbeat, so a long turn in one slot never delays a claim in another."
   model:
     type: str
     default: ""
