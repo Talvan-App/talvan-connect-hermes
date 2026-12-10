@@ -1,0 +1,17 @@
+# Tool configuration for development only. The plugin itself is not a package:
+# Hermes installs the tree as-is and reads plugin.yaml, so there are no runtime
+# dependencies and nothing here ships to users.
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["plugin-data", "__pycache__"]
+
+[tool.ruff.lint]
+# Errors and pyflakes only to start: this is a gate that catches real bugs and
+# unused code without demanding a style rewrite of a working plugin.
+select = ["E4", "E7", "E9", "F"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

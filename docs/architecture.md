@@ -1,0 +1,124 @@
+# Architecture
+
+This plugin is a **seat**: Talvan holds the work, the tools and the record; the
+machine holds the model and the files. Everything below follows from that split.
+
+## One wake
+
+```
+Talvan                         this machine
+  │  POST /work (long-poll 25 s)
+  │────────────────────────────────▶ claim the oldest due session
+  │◀──────────────────────────────── {run, session, asker, task, budget}
+  │  GET /runs/{run}
+  │────────────────────────────────▶ context, transcript, tools, pending_calls
+  │                                  resume any committed-but-unrun call
+  │                                  build the brief, run `hermes chat --oneshot`
+  │  POST /runs/{run}/heartbeat      (every 25 s: lease, cancel, steers, progress)
+  │────────────────────────────────▶
+  │  POST /runs/{run}/steps          answer text + optional declared calls
+  │────────────────────────────────▶ Talvan runs the calls, returns results
+  │◀──────────────────────────────── done? results? next tools?
+  │  POST /runs/{run}/end            only to fail or give the run back
+  │────────────────────────────────▶
+```
+
+A turn with no declared calls ends the session: the turn did the work itself.
+Declared calls are how the model asks Talvan to act (`tracker_create_issue`,
+`send_*`, …); every call that changes something carries a one-line `why`, which
+is what a person sees on the approval card.
+
+## Modules
+
+| module | responsibility | why it is separate |
+| --- | --- | --- |
+| `config.py` | `DEFAULTS`, env overrides, `Settings` | one place a setting is born; the manifest and README are checked against it |
+| `protocol.py` | the HTTP client and error classes | the server contract in one file, no retries hidden in call sites |
+| `supervisor.py` | `Status`, `Heartbeat`, `Seat`, the run loop | the only place that decides what runs and when |
+| `hermes_turn.py` | spawn `hermes chat`, parse its stream | the turn is a subprocess with timers, not a library call; its failure modes are its own |
+| `prompt.py` | build the brief, parse the answer | the prompt is the product surface the model sees; tests pin its phrases |
+| `release.py` | the disclosure decision (`send`/`summarise`/`hold`/`deflect`) | a pure function, deliberately small, shared by the seat and the brief |
+| `secrets.py` | token resolution and redaction | one order, one place to audit |
+| `boot.py` | launchd job | macOS-only packaging, must not leak into the loop |
+| `cli.py` / `tool.py` | `hermes talvan …`, `/talvan`, `talvan_status` | operator surface; read-only except `run`, `token`, `ask`, `install-boot` |
+
+## State on disk
+
+All of it lives under `plugin-data/talvan-linked-seat/`:
+
+| path | what it is | lifetime |
+| --- | --- | --- |
+| `status.json` | pid, run, task, counters, last error | rewritten on every event; read by `status` |
+| `events.jsonl` | the seat's own record (`run.claimed`, `turn.finished`, `release.decided`, …) | append-only; `events -n` |
+| `pending/` | asks refused by the owner gate | until `pending --clear` |
+| `drafts/` | replies held for the owner | until the owner reads them |
+| `grants.json` | standing grants per asker | owner-edited |
+| `token` | last-resort token file (0600) | only when no env, `.env` or Keychain |
+| `supervisor.lock` | `flock` guard | one supervisor |
+
+Nothing here is a source of truth for the work. If the machine burns down, the
+session history is still in Talvan; this directory only explains what this seat
+did.
+
+## The three boundaries
+
+1. **Token scope.** `tvr_…` resolves to one runtime and reaches only
+   `/v1/ai-agent-runtime/*`. It is not a person's session and carries no scopes.
+2. **Owner gate.** With `personal_agent: true`, a wake whose `asker.id` is not
+   `owner_id` runs **no turn**; the ask is queued and the session gets one line.
+   No owner configured means nothing runs. This is the boundary that protects
+   the machine's terminal, files and memory, which Talvan cannot see.
+3. **Release gate.** With `release_mode: draft`, a non-owner ask may run, but a
+   reply is only posted if every scope label it declares in
+   `<!-- drew_on: … -->` is inside the asker's scope. Five never-release classes
+   are a constant in code; no grant widens them.
+
+The first two are cheap to test and are the reason the plugin's tests exist.
+
+## The contract
+
+`docs/ai-agents-linked-runtime.md` in `Talvan-App/mono` is the wire contract; the
+plugin is one implementation of it (the Rust `talvan-agent` is the other). When
+the server changes a shape, the change lands there first, then here:
+`protocol.py` and `tests/mock_talvan.py` move together, and the mock is the
+executable version of the contract.
+
+There is no version negotiation. The client tolerates missing optional fields
+and treats unknown result shapes as opaque; a change that needs more than that
+is a MINOR release with a `requires_hermes`-style note in the CHANGELOG.
+
+## Two supervisors, one implementation (ENG-79)
+
+There are two designs in the wild:
+
+- **this repository** — one long-poll, one run at a time, with the owner gate,
+  the release gate, drafts, receipts and 91 tests;
+- **`plugins/talvan-linked-seat` in mono** (until ENG-79) — a Worker per
+  concurrent run, one long-poll each, no owner or release gate.
+
+The target is the first design with the second's concurrency: a seat that can
+drive N runs at once, where each worker holds the gates for its own run. The
+mono copy is deleted in the release that lands that (0.3.0). The decision and
+its consequences are recorded in
+[`docs/decisions/0001-one-seat-implementation.md`](decisions/0001-one-seat-implementation.md).
+
+## Failure handling, by symptom
+
+| symptom | where it is handled |
+| --- | --- |
+| turn silent for 180 s / no first event in 600 s | `hermes_turn.py` kills the child, `supervisor._fail_turn` posts what it wrote and names the reason |
+| turn over the hard ceiling | `turn_timeout_seconds` |
+| gateway restart mid-turn | the run is given back; the next wake re-attaches and resumes at the last committed step |
+| second supervisor starts | `flock` makes it wait; `status` shows the holder |
+| token revoked | `protocol` classifies 401/403, the seat parks loudly instead of spinning |
+| seat paused in Talvan | `403 agent_paused`, wait 60 s, keep the process |
+| crash | `GET /runs` on start re-attaches open runs |
+| a reply that must not leave | `release.py`, `gate_release`, drafts |
+
+## What is deliberately absent
+
+- No runtime dependencies. The plugin runs inside someone else's Hermes process.
+- No telemetry, no update check, no second network destination.
+- No self-updater. Users move forward through `hermes plugins update` and the
+  catalog pin.
+- No background threads beyond the heartbeat and the turn's own process.

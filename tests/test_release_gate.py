@@ -1,6 +1,5 @@
 """The gate between a turn's answer and the step Talvan posts to the asker (ENG-51)."""
 import json
-import os
 import unittest
 
 try:
