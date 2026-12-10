@@ -105,5 +105,46 @@ class BuildPrompt(unittest.TestCase):
         self.assertIn("no calls ends the session", build_prompt(self.ctx))
 
 
+class NoteShape(unittest.TestCase):
+    """ENG-77: a note on an issue is one line, a short body and folded details, and a refusal
+    asks for the call again rather than ending the run without its note."""
+
+    ctx = {
+        "agent": {"name": "Fixer", "handle": "fixer"},
+        "asker": {"name": "Priya"},
+        "session": {"title": "Fix the failing import in ENG-412", "product": "tracker"},
+        "transcript": "THE PERSON YOU WORK FOR: fix the import",
+        "tools": [{"name": "tracker_comment_issue", "description": "Comment.", "schema": {"type": "object"}}],
+    }
+    refusal = ("A comment is one line, a short body and details. Yours has a longest sentence of "
+               "20 words (25 at most), a longest paragraph of 61 words (60 at most), and 3 "
+               "identifiers in the prose (none): put branch names, commits, checks and paths in "
+               "details.")
+
+    def test_the_brief_teaches_the_three_parts(self):
+        brief = build_prompt(self.ctx)
+        for needle in ("`summary`", "`details`", "one line", "make the call again"):
+            self.assertIn(needle, brief)
+
+    def test_a_seat_without_tracker_tools_is_not_taught_them(self):
+        chat = {**self.ctx, "tools": [{"name": "chat_send", "description": "Send.", "schema": {}}]}
+        self.assertNotIn("A note on an issue", build_prompt(chat))
+
+    def test_a_refused_note_is_asked_for_again(self):
+        brief = build_prompt(self.ctx, results=[{"call_id": "call_1", "ok": False, "error": self.refusal}])
+        self.assertIn("Talvan refused your note", brief)
+        self.assertIn("longest paragraph of 61 words", brief)
+        self.assertIn("Make the call again", brief)
+
+    def test_another_failure_is_not_treated_as_a_refused_note(self):
+        brief = build_prompt(self.ctx, results=[{"call_id": "call_1", "ok": False,
+                                                 "error": 'No issue "ENG-9" you can see.'}])
+        self.assertNotIn("Talvan refused your note", brief)
+
+    def test_a_note_that_went_in_is_not_asked_for_again(self):
+        brief = build_prompt(self.ctx, results=[{"call_id": "call_1", "ok": True, "output": {"id": "c_1"}}])
+        self.assertNotIn("Talvan refused your note", brief)
+
+
 if __name__ == "__main__":
     unittest.main()

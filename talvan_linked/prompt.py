@@ -22,6 +22,21 @@ MAX_CALLS = 12
 WHY_MAX = 200
 TEXT_MAX = 4000
 
+# The tools that write on an issue, and the start of the refusal Talvan answers one with when the
+# note reads as a wall (ENG-77).
+NOTE_TOOLS = ("tracker_comment_issue", "tracker_create_issue", "tracker_update_issues")
+NOTE_REFUSAL = "A comment is one line, a short body and details"
+
+NOTE_SHAPE = (
+    "When you write on an issue, send two fields. `summary` is what the person reads: one line on "
+    "what changed or where it stopped, then a short body on what it means and what they must do. "
+    "`details` holds the branch names, commits, check names and paths, folded for the next agent. "
+    "Talvan counts a run's summary before it stores it and refuses a sentence over 25 words, a "
+    "paragraph over 60, or an identifier in the prose, naming all three counts. A refusal is not "
+    "the end of the note: make the call again with those moved into `details`. The same pair goes "
+    "on tracker_create_issue and tracker_update_issues."
+)
+
 _BLOCK = re.compile(r"```(?:talvan(?:-calls)?|json)\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 
 
@@ -106,6 +121,29 @@ def _disclosure_brief(asker: dict, session: dict, owner_label: str = "the owner"
     )
 
 
+def _has_note_tools(ctx: dict) -> bool:
+    """Whether this turn may write on an issue at all (ENG-77): a seat with no Tracker tool is not
+    taught a shape it cannot use."""
+    return any(isinstance(t, dict) and str(t.get("name") or "") in NOTE_TOOLS
+               for t in (ctx.get("tools") or []))
+
+
+def _refused_note(results: Optional[list]) -> str:
+    """The line to add when Talvan refused a note for its shape (ENG-77): the seat makes the call
+    again with the identifiers in `details`, instead of ending the run without its note. Empty when
+    nothing was refused that way."""
+    for row in results or []:
+        if not isinstance(row, dict) or row.get("ok") is not False:
+            continue
+        error = row.get("error")
+        said = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False, default=str)
+        if NOTE_REFUSAL in said:
+            return ("Talvan refused your note: " + said.strip()[:600] + " Make the call again, with "
+                    "`summary` as one line and a short body and the branch names, commits, check "
+                    "names and paths in `details`.")
+    return ""
+
+
 def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
                  results: Optional[list] = None, pending: Optional[list] = None,
                  owner_label: str = "the owner") -> str:
@@ -150,6 +188,9 @@ def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
     parts.append("## What has happened so far\n" + (ctx.get("transcript") or "(nothing yet)"))
     if results:
         parts.append("## Results of the action(s) you asked for last turn\n" + json.dumps(results, indent=2, ensure_ascii=False))
+        refused = _refused_note(results)
+        if refused:
+            parts.append(refused)
     if steers:
         said = "\n".join(
             f"- {s.get('name') or 'someone'}: {s.get('text') or s.get('body') or ''}"
@@ -166,11 +207,13 @@ def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
     parts.append("## What you may ask Talvan to do\n"
                  "Talvan runs these itself, as the person who asked, at their levels. You cannot "
                  "call them directly; you ask.\n" + _tools(ctx))
+    if _has_note_tools(ctx):
+        parts.append("## A note on an issue\n" + NOTE_SHAPE)
 
     parts.append(
         "## How to answer\n"
         "1. Do the work with your own tools first. Read what you need; check your claims.\n"
-        "2. Write the answer the person should see. Plain, short, honest: never claim a change "
+        "2. Write the answer the person should see. Honest: never claim a change "
         "you only proposed.\n"
         "3. If — and only if — the work needs Talvan to do something (write a record, comment on "
         "an issue, send a reply, read a record you cannot reach), end your message with exactly "
