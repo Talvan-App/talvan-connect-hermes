@@ -271,6 +271,7 @@ through the credential route.
 | One supervisor only | `flock` on `plugin-data/talvan-linked-seat/supervisor.lock`; a second supervisor waits for the holder instead of splitting work |
 | Several runs at once | `concurrency` slots (default 4); each holds its own long-poll, heartbeat and turn, so one long turn never delays a claim in another |
 | Lease | heartbeat every 25 s; Talvan's lease is 90 s, the claim 30 s |
+| A bad gateway | a 5xx from the edge is retried; one blip never shows as `error`, and the next successful poll clears the state and message |
 | A long turn | the heartbeat carries `progress` (`elapsed_seconds`, `calls`, `files`), so the run page shows `7m 12s · 84 calls · 3 files` while the model works |
 | Silence | a turn is stopped after `turn_idle_seconds` with no stream event, or `turn_first_event_seconds` to the first; `turn_timeout_seconds` is only the hard ceiling |
 | A stopped turn | whatever it had written is posted, and the step (or `/end {error}`) names the reason |

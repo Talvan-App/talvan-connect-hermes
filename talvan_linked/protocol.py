@@ -28,8 +28,10 @@ class TalvanError(RuntimeError):
     def message(self) -> str:
         try:
             data = json.loads(self.body)
-            if isinstance(data, dict) and data.get("error"):
-                return str(data["error"])
+            if isinstance(data, dict):
+                for key in ("error", "title", "detail"):
+                    if data.get(key):
+                        return str(data[key])[:300]
         except Exception:
             pass
         return self.body[:300] or f"HTTP {self.status}"

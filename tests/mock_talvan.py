@@ -27,6 +27,7 @@ class MockTalvan:
         self.ended: list[str] = []
         self.ended_bodies: list[dict] = []
         self.resumed = 0
+        self.work_failures: list[tuple[int, str]] = []
         self.started: list[dict] = []
         self.receipts: dict[str, dict] = {}
         self.session: dict[str, Any] = {}
@@ -63,6 +64,11 @@ class MockTalvan:
         run = {"id": run_id, "seq": n, "state": "open", "session_id": session_id}
         self.queued.append(run)
         return run
+
+    def fail_work(self, status: int = 502,
+                  body: str = '{"title":"Error 502: Bad gateway"}', times: int = 1) -> None:
+        """Make the next `times` long-polls fail with this status and body."""
+        self.work_failures.extend([(status, body)] * max(0, int(times)))
 
     def open_run(self, run_id: str = "agr_live", session_id: Optional[str] = None) -> dict:
         """A run a previous process held, to test re-attach."""
@@ -165,6 +171,10 @@ class MockTalvan:
                 with mock.lock:
                     mock.requests.append(("POST", self.path, body))
                     if self.path == "/v1/ai-agent-runtime/work":
+                        if mock.work_failures:
+                            code, text = mock.work_failures.pop(0)
+                            return self._json(code, json.loads(text) if text.startswith("{")
+                                              else {"error": text})
                         if not mock.queued:
                             return self._json(204, None)
                         run = mock.queued.pop(0)
