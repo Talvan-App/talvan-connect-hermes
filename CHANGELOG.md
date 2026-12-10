@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0 — 2026-12-10
+
+Concurrent runs, with the owner and release gates inside each one. This is the
+merge of the two seat implementations (ENG-79): the parallel worker design from
+Talvan's monorepo and the gates, drafts and receipts from 0.2.0 are now one
+supervisor.
+
+- `concurrency` (default 4, 1-32): each slot holds its own long-poll, heartbeat
+  and Hermes turn, so a long turn in one slot never delays a claim in another.
+  Claims are still serialised in one poll loop, and `flock` still allows one
+  supervisor per machine.
+- The owner gate, `release_mode` / `drew_on`, grants and drafts run inside the
+  run's own thread. A guest ask is gated identically whether one run or four are
+  live.
+- Re-attach after a restart drives every open run, bounded by slots; shutdown
+  cancels every live heartbeat and gives each run back.
+- The status file lists `active` runs; `hermes talvan status` shows them.
+  Top-level `run`/`task` still name the newest, so older scripts keep working.
+- A test-stub turn command no longer gets invoked a second time for the
+  session rename.
+- 99 tests; no network and no model.
+
 ## 0.2.0 — 2026-12-10
 
 First public release. The plugin has been running as the seat behind a personal

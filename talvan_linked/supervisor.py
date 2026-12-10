@@ -320,7 +320,15 @@ def _slim_results(results: Any) -> list[dict]:
 # --------------------------------------------------------------------------- status
 
 class Status:
+    """The status file, written by every run thread and read by `hermes talvan status`.
+
+    Several runs update it at once, so every read-modify-write is under a lock. `active`
+    lists the runs being driven now; `run`/`session`/`task` name the newest one so the
+    single-run status lines older builds and scripts read keep working.
+    """
+
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.data: dict[str, Any] = {
             "plugin": PLUGIN_ID,
             "version": VERSION,
@@ -329,8 +337,11 @@ class Status:
             "run": None,
             "session": None,
             "task": None,
+            "agent": None,
             "api_base": None,
             "token_source": None,
+            "concurrency": None,
+            "active": [],
             "started_at": now_iso(),
             "updated_at": now_iso(),
             "last_wake_at": None,
@@ -345,7 +356,76 @@ class Status:
         }
 
     def set(self, **values: Any) -> None:
-        self.data.update(values)
+        with self._lock:
+            self.data.update(values)
+            self._touch()
+
+    def bump(self, key: str, n: int = 1) -> None:
+        with self._lock:
+            self.data[key] = int(self.data.get(key) or 0) + n
+            self._touch()
+
+    def begin_run(self, run: str, *, session: Optional[str] = None,
+                  task: Optional[str] = None, agent: Optional[str] = None) -> None:
+        with self._lock:
+            active = [r for r in self.data.get("active", []) if r.get("run") != run]
+            active.append({"run": run, "session": session, "task": task, "agent": agent,
+                           "state": "working", "started_at": now_iso(),
+                           "last_step_at": None, "last_heartbeat_at": None, "progress": None})
+            self.data["active"] = active
+            self.data.update(run=run, session=session, task=task, agent=agent,
+                             state="working", last_wake_at=now_iso())
+            self._touch()
+
+    def update_run(self, run: str, **values: Any) -> None:
+        with self._lock:
+            for entry in self.data.get("active", []):
+                if entry.get("run") == run:
+                    entry.update(values)
+                    break
+            self.data.update(values)
+            self._touch()
+
+    def heartbeat(self, run: str, progress: Optional[dict]) -> None:
+        with self._lock:
+            now = now_iso()
+            self.data["last_heartbeat_at"] = now
+            self.data["last_progress"] = progress
+            self.data["heartbeats"] = int(self.data.get("heartbeats") or 0) + 1
+            for entry in self.data.get("active", []):
+                if entry.get("run") == run:
+                    entry["last_heartbeat_at"] = now
+                    entry["progress"] = progress
+                    break
+            self._touch()
+
+    def end_run(self, run: str) -> None:
+        with self._lock:
+            active = [r for r in self.data.get("active", []) if r.get("run") != run]
+            self.data["active"] = active
+            if self.data.get("run") == run:
+                last = active[-1] if active else {}
+                self.data.update(run=last.get("run"), session=last.get("session"),
+                                 task=last.get("task"), agent=last.get("agent"))
+            if active:
+                self.data["state"] = "working"
+            elif self.data.get("state") not in ("paused", "refused", "error"):
+                self.data["state"] = "idle"
+            self._touch()
+
+    def mark_idle(self) -> None:
+        with self._lock:
+            if self.data.get("active"):
+                self.data["state"] = "working"
+            elif self.data.get("state") not in ("paused", "refused", "error"):
+                self.data.update(state="idle", run=None, session=None, task=None, agent=None)
+            self._touch()
+
+    def active_runs(self) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self.data.get("active", [])]
+
+    def _touch(self) -> None:
         self.data["updated_at"] = now_iso()
         self.write()
 
@@ -417,8 +497,7 @@ class Heartbeat(threading.Thread):
             except TalvanError as exc:
                 log.warning("heartbeat failed (%s); lease may lapse: %s", exc.status, exc.message)
                 continue
-            self.status.set(last_heartbeat_at=now_iso(), last_progress=self.progress)
-            self.status.data["heartbeats"] = int(self.status.data.get("heartbeats") or 0) + 1
+            self.status.heartbeat(self.run_id, self.progress)
             steers = answer.get("steers") or []
             if steers:
                 with self._lock:
@@ -432,6 +511,11 @@ class Heartbeat(threading.Thread):
         with self._lock:
             out, self._steers = self._steers, []
         return out
+
+    def add_steers(self, rows: list[dict]) -> None:
+        """Steers that arrived on a step's response, for the next turn to read."""
+        with self._lock:
+            self._steers.extend(s for s in rows if isinstance(s, dict))
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -448,8 +532,56 @@ class Seat:
         self.client = client
         self.status = Status()
         self.stop_event = threading.Event()
-        self.heartbeat: Optional[Heartbeat] = None
+        # One slot per concurrent run. A slot is held from the moment a run is claimed until
+        # its thread finishes; the poll loop only claims when a slot is free, so the seat never
+        # takes more work than it can drive.
+        self.concurrency = max(1, min(32, int(self.settings.concurrency or 4)))
+        self._slots = threading.Semaphore(self.concurrency)
+        self._threads: dict[str, threading.Thread] = {}
+        self._threads_lock = threading.Lock()
+        self._heartbeats: set[Heartbeat] = set()
+        self._heartbeats_lock = threading.Lock()
         self._lock_file = None
+        self._refusal = ""
+        self._stopping = False
+
+    # -- live runs --------------------------------------------------------
+    def _register_heartbeat(self, hb: Heartbeat) -> None:
+        with self._heartbeats_lock:
+            self._heartbeats.add(hb)
+
+    def _unregister_heartbeat(self, hb: Heartbeat) -> None:
+        with self._heartbeats_lock:
+            self._heartbeats.discard(hb)
+
+    def cancel_workers(self) -> None:
+        """Ask every live run to stop at its next safe point (turn end or heartbeat)."""
+        with self._heartbeats_lock:
+            live = list(self._heartbeats)
+        for hb in live:
+            hb.cancel_event.set()
+
+    def open_runs(self) -> list[str]:
+        """Runs a previous process left open, one id each.
+
+        A transient failure to list them is not fatal: the poll loop retires a dead run's
+        lease on its own, so the seat can keep working. A refused token is fatal and is
+        raised for the caller to park on.
+        """
+        assert self.client is not None
+        try:
+            rows = self.client.open_runs()
+        except Refused:
+            raise
+        except TalvanError as exc:
+            log.warning("could not list open runs: %s", exc.message)
+            return []
+        out: list[str] = []
+        for row in rows:
+            run = str(row.get("id") or "")
+            if run and run not in out:
+                out.append(run)
+        return out
 
     # -- token / client ---------------------------------------------------
     def ensure_client(self) -> Client:
@@ -507,13 +639,9 @@ class Seat:
         return ctx
 
     # -- one turn ----------------------------------------------------------
-    def _say_progress(self, progress: dict) -> None:
-        """What the live turn is doing, for the next heartbeat to carry to Talvan."""
-        if self.heartbeat is not None:
-            self.heartbeat.set_progress(progress)
-
     def think(self, run: str, ctx: dict, steers: Optional[list] = None,
-              results: Optional[list] = None, step_no: int = 0) -> prompt_mod.Answer:
+              results: Optional[list] = None, step_no: int = 0,
+              heartbeat: Optional["Heartbeat"] = None) -> prompt_mod.Answer:
         nudge = ""
         title = str((ctx.get("session") or {}).get("title") or "Talvan session").strip()
         pending = list_pending()
@@ -524,9 +652,9 @@ class Seat:
                                             owner_label=self.settings.owner_label)
             log.debug("turn brief for %s:\n%s", run, brief[:4000])
             turn = run_turn(brief, self._turn_settings(ctx),
-                            cancel=self.heartbeat.cancel_event if self.heartbeat else None,
-                            progress=self._say_progress)
-            self.status.data["turns"] = int(self.status.data.get("turns") or 0) + 1
+                            cancel=heartbeat.cancel_event if heartbeat else None,
+                            progress=heartbeat.set_progress if heartbeat else None)
+            self.status.bump("turns")
             log.info("turn for %s: %d chars, %d ms, session %s", run, len(turn.text),
                      turn.duration_ms, turn.session_id or "?")
             record("turn.finished", run=run, step=step_no, session=turn.session_id,
@@ -677,15 +805,15 @@ class Seat:
                     "done; ask again to continue.")
             try:
                 out = self.client.step(run, step_no, body, [])  # type: ignore[union-attr]
-                self.status.data["steps"] = int(self.status.data.get("steps") or 0) + 1
-                self.status.set(last_step_at=now_iso(),
-                                session_state=out.get("state") or "working")
+                self.status.bump("steps")
+                self.status.update_run(run, last_step_at=now_iso(),
+                                       session_state=out.get("state") or "working")
                 if out.get("done"):
-                    self.status.set(last_error=str(exc))
+                    self.status.update_run(run, last_error=str(exc))
                     return  # the step and its reason are on the trace
             except TalvanError as stop:
                 log.warning("run %s: could not post the stopped turn's work: %s", run, stop.message)
-        self.status.set(last_error=str(exc))
+        self.status.update_run(run, last_error=str(exc))
         try:
             self.client.end(run, error=str(exc))  # type: ignore[union-attr]
         except TalvanError as stop:
@@ -720,25 +848,27 @@ class Seat:
         try:
             step_no = int(session.get("steps") or 0) + 1
             out = self.client.step(run, step_no, text, [])  # type: ignore[union-attr]
-            self.status.set(last_step_at=now_iso(),
-                            session_state=out.get("state") or "working")
+            self.status.update_run(run, last_step_at=now_iso(),
+                                   session_state=out.get("state") or "working")
         except TalvanError as exc:
             log.warning("run %s: could not post the refusal: %s", run, exc.message)
-        self.status.set(last_error=f"refused: {refusal.get('reason')}")
+        self.status.update_run(run, last_error=f"refused: {refusal.get('reason')}")
 
     def drive(self, run: str) -> None:
         assert self.client is not None
-        self.heartbeat = Heartbeat(self.client, run, self.settings.heartbeat_seconds, self.status)
-        self.heartbeat.start()
+        hb = Heartbeat(self.client, run, self.settings.heartbeat_seconds, self.status)
+        self._register_heartbeat(hb)
+        hb.start()
         results: Optional[list] = None
+        session_state = ""
         steps = 0
         try:
             ctx = self.context(run)
             session = ctx.get("session") or {}
             agent = ctx.get("agent") or {}
             asker = ctx.get("asker") or {}
-            self.status.set(state="working", run=run, session=session.get("id"),
-                            task=session.get("title"), agent=agent.get("name"))
+            self.status.begin_run(run, session=session.get("id"), task=session.get("title"),
+                                  agent=agent.get("name"))
             record("run.claimed", run=run, session=session.get("id"), task=session.get("title"),
                    asker_id=asker.get("id"), asker_name=asker.get("name"),
                    verified=owner_match(self.settings, ctx))
@@ -750,15 +880,16 @@ class Seat:
             if owner_match(self.settings, ctx) == "name":
                 log.warning("run %s: the asker was matched by display name; set owner_id to "
                             "this asker's id (%s) for a hard gate", run, asker.get("id") or "?")
-            while not self.stop_event.is_set() and not self.heartbeat.cancel_event.is_set():
+            while not self.stop_event.is_set() and not hb.cancel_event.is_set():
                 if steps >= self.settings.max_steps_per_wake:
                     log.warning("run %s asked for %d steps in one wake; leaving the rest", run, steps)
                     break
                 try:
-                    answer = self.think(run, ctx, steers=self.heartbeat.take_steers(), results=results)
+                    answer = self.think(run, ctx, steers=hb.take_steers(), results=results,
+                                        step_no=steps, heartbeat=hb)
                 except TurnError as exc:
-                    if self.heartbeat.cancel_event.is_set():
-                        log.info("run %s: the turn was stopped (%s)", run, self.heartbeat.cancel_reason)
+                    if hb.cancel_event.is_set():
+                        log.info("run %s: the turn was stopped (%s)", run, hb.cancel_reason)
                         return
                     log.error("run %s: %s", run, exc)
                     self._fail_turn(run, exc, session)
@@ -773,14 +904,13 @@ class Seat:
                        done=answer_out.get("done"), left=answer_out.get("left"),
                        results=_slim_results(answer_out.get("results")),
                        changes=answer_out.get("changes"), steers=answer_out.get("steers"))
-                self.status.data["steps"] = int(self.status.data.get("steps") or 0) + 1
-                self.status.set(last_step_at=now_iso(),
-                                session_state=answer_out.get("state") or "working")
+                session_state = str(answer_out.get("state") or "working")
+                self.status.bump("steps")
+                self.status.update_run(run, last_step_at=now_iso(), session_state=session_state)
                 results = answer_out.get("results") or None
                 extra = answer_out.get("steers") or []
                 if extra:
-                    with self.heartbeat._lock:  # noqa: SLF001 - same object, deliberate
-                        self.heartbeat._steers.extend(s for s in extra if isinstance(s, dict))
+                    hb.add_steers(extra)
                 if answer_out.get("state") == "stopped":
                     log.info("run %s stopped: %s", run, answer_out.get("reason"))
                 if answer_out.get("done"):
@@ -796,48 +926,76 @@ class Seat:
                 ctx = self.context(run)
                 session = ctx.get("session") or session
         finally:
-            if self.heartbeat is not None:
-                self.heartbeat.stop()
-            if self.heartbeat is not None and self.heartbeat.cancel_reason:
-                log.info("run %s ended early: %s", run, self.heartbeat.cancel_reason)
-            record("run.ended", run=run, steps=steps,
-                   session_state=self.status.data.get("session_state"),
-                   cancelled=self.heartbeat.cancel_reason if self.heartbeat else "")
-            self.heartbeat = None
-            self.status.set(state="idle", run=None)
+            hb.stop()
+            self._unregister_heartbeat(hb)
+            if hb.cancel_reason:
+                log.info("run %s ended early: %s", run, hb.cancel_reason)
+            record("run.ended", run=run, steps=steps, session_state=session_state,
+                   cancelled=hb.cancel_reason)
+            self.status.end_run(run)
             try:
                 self.client.end(run)
             except TalvanError as exc:
                 log.debug("end %s: %s", run, exc.message)
 
-    # -- re-attach ---------------------------------------------------------
-    def reattach(self) -> bool:
-        assert self.client is not None
+    # -- one run per thread ------------------------------------------------
+    def _spawn(self, run: str) -> None:
+        """Start a thread for *run*. The caller holds a slot; the thread releases it."""
+        thread = threading.Thread(target=self._drive_guarded, args=(run,),
+                                  name=f"talvan-run-{run[-8:]}", daemon=True)
+        with self._threads_lock:
+            self._threads[run] = thread
+        thread.start()
+
+    def _join_all(self, timeout: Optional[float] = None) -> None:
+        with self._threads_lock:
+            threads = list(self._threads.values())
+        for thread in threads:
+            thread.join(timeout)
+
+    def _drive_guarded(self, run: str) -> None:
+        """One thread's whole life: drive a run, survive its failure, give the slot back."""
         try:
-            runs = self.client.open_runs()
-        except TalvanError as exc:
-            log.warning("could not list open runs: %s", exc.message)
-            return False
-        drove = False
-        for row in runs:
-            run = str(row.get("id") or "")
-            if not run or self.stop_event.is_set():
-                continue
-            log.info("re-attaching to open run %s (seq %s)", run, row.get("seq"))
-            drove = True
-            try:
-                self.drive(run)
-            except RunClosed as exc:
-                log.info("run %s is gone: %s", run, exc.message)
-            except Refused:
-                raise
-            except TalvanError as exc:
-                log.warning("run %s failed: %s", run, exc.message)
-        return drove
+            self.drive(run)
+        except RunClosed as exc:
+            log.info("run %s was closed under us: %s", run, exc.message)
+        except Refused as exc:
+            self.refuse(exc)
+        except (TurnError, TalvanError) as exc:
+            log.error("run %s failed: %s", run, exc)
+            if getattr(exc, "stderr", ""):
+                log.error("turn stderr:\n%s", exc.stderr)  # type: ignore[attr-defined]
+            self._end_with_error(run, exc)
+        except Exception:  # noqa: BLE001 - one bad run must not stop the other slots
+            log.exception("run %s failed unexpectedly", run)
+            self._end_with_error(run, None)
+        finally:
+            with self._threads_lock:
+                self._threads.pop(run, None)
+            self._slots.release()
+
+    def _end_with_error(self, run: str, exc: Optional[BaseException]) -> None:
+        try:
+            if isinstance(exc, TurnError):
+                self.client.end(run, error=str(exc))  # type: ignore[union-attr]
+            else:
+                self.client.end(run)  # type: ignore[union-attr]
+        except TalvanError:
+            pass
+
+    def refuse(self, exc: Refused) -> None:
+        log.error("Talvan refused this token (%s). Re-link the seat and paste the new "
+                  "token with `hermes talvan token`.", exc.message)
+        self._refusal = exc.message
+        self.status.set(state="refused", last_error=exc.message)
+        self.stop_event.set()
+        self.cancel_workers()
 
     # -- the loop ----------------------------------------------------------
     def run_forever(self, once: bool = False) -> int:
         configure_logging()
+        if once:
+            self.concurrency = 1
         if not self.acquire_lock():
             if once:
                 return 0
@@ -866,100 +1024,151 @@ class Seat:
                     break
                 except secrets.TokenError:
                     continue
-        self.status.set(state="idle" if self.client else "no_token")
-        log.info("talvan seat up: %s as %s", self.settings.api_base, self._token_source)
+        self.status.set(state="idle" if self.client else "no_token",
+                        concurrency=self.concurrency)
+        log.info("talvan seat up: %s as %s, %d slot(s)", self.settings.api_base,
+                 self._token_source, self.concurrency)
+
+        if once:
+            return self._run_once()
 
         backoff = 1
         try:
+            try:
+                open_runs = self.open_runs()
+            except Refused as exc:
+                self.refuse(exc)
+                open_runs = []
+            for run in open_runs:
+                if self.stop_event.is_set():
+                    break
+                while not self.stop_event.is_set():
+                    if self._slots.acquire(timeout=0.5):
+                        break
+                else:
+                    break
+                log.info("re-attaching to open run %s", run)
+                self._spawn(run)
+
             while not self.stop_event.is_set():
-                try:
-                    if self.reattach():
-                        backoff = 1
-                        continue
-                except Refused as exc:
-                    log.error("Talvan refused this token (%s). Re-link the seat and paste the new "
-                              "token with `hermes talvan token`.", exc.message)
-                    self.status.set(state="refused", last_error=exc.message)
-                    return 0
+                if not self._slots.acquire(timeout=0.5):
+                    continue
                 try:
                     wake = self.client.work(self.settings.wait_seconds)  # type: ignore[union-attr]
                 except Paused as exc:
+                    self._slots.release()
                     log.warning("the seat is paused (%s); waiting 60s", exc.message)
                     self.status.set(state="paused", last_error=exc.message)
                     self.stop_event.wait(60)
+                    self.status.set(state="idle")
                     continue
                 except Refused as exc:
-                    log.error("Talvan refused this token (%s). Re-link the seat and paste the new "
-                              "token with `hermes talvan token`.", exc.message)
-                    self.status.set(state="refused", last_error=exc.message)
+                    self._slots.release()
+                    self.refuse(exc)
                     return 0
                 except Transient as exc:
+                    self._slots.release()
                     log.warning("long-poll failed (%s); retrying in %ds", exc.message, backoff)
                     self.status.set(state="error", last_error=exc.message)
                     self.stop_event.wait(backoff)
                     backoff = min(30, backoff * 2)
                     continue
                 except TalvanError as exc:
+                    self._slots.release()
                     log.error("long-poll refused: %s", exc.message)
                     self.status.set(state="error", last_error=exc.message)
                     self.stop_event.wait(30)
                     continue
                 backoff = 1
                 if not wake:
-                    self.status.set(state="idle", run=None)
-                    if once:
-                        return 0
+                    self._slots.release()
+                    self.status.mark_idle()
                     continue
                 run = str((wake.get("run") or {}).get("id") or "")
                 task = str((wake.get("wake") or {}).get("task") or "")
                 if not run:
+                    self._slots.release()
                     log.warning("a wake without a run; ignoring")
                     continue
-                self.status.set(last_wake_at=now_iso(), run=run, task=task)
                 log.info("claimed %s: %s", run, task[:200])
-                try:
-                    self.drive(run)
-                except RunClosed as exc:
-                    log.info("run %s was closed under us: %s", run, exc.message)
-                except Refused as exc:
-                    log.error("token refused mid-run (%s)", exc.message)
-                    self.status.set(state="refused", last_error=exc.message)
-                    return 0
-                except (TurnError, TalvanError) as exc:
-                    log.error("run %s failed: %s", run, exc)
-                    if getattr(exc, "stderr", ""):
-                        log.error("turn stderr:\n%s", exc.stderr)  # type: ignore[attr-defined]
-                    self.status.set(state="error", last_error=str(exc), run=None)
-                    try:
-                        if isinstance(exc, TurnError):
-                            self.client.end(run, error=str(exc))  # type: ignore[union-attr]
-                        else:
-                            self.client.end(run)  # type: ignore[union-attr]
-                    except TalvanError:
-                        pass
-                    self.stop_event.wait(2)
-                if once:
-                    return 0
+                self._spawn(run)  # the slot passes to the run's thread
         finally:
+            self.stop_event.set()
+            self.cancel_workers()
+            self._join_all(timeout=5)
             self.release_lock()
-            if self.status.data.get("state") not in ("refused",):
-                self.status.set(state="stopped", run=None)
+            if self._refusal:
+                self.status.set(state="refused", last_error=self._refusal, run=None)
             else:
-                self.status.set(run=None)
+                self.status.set(state="stopped", run=None)
+            log.info("talvan seat stopped")
+        return 0
+
+    def _run_once(self) -> int:
+        """`--once`: drive what a previous process left open, then claim at most one wake."""
+        assert self.client is not None
+        try:
+            try:
+                open_runs = self.open_runs()
+            except Refused as exc:
+                self.refuse(exc)
+                open_runs = []
+            for run in open_runs:
+                if self.stop_event.is_set():
+                    break
+                while not self.stop_event.is_set():
+                    if self._slots.acquire(timeout=0.5):
+                        break
+                else:
+                    break
+                log.info("re-attaching to open run %s", run)
+                self._spawn(run)
+                self._join_all()
+            if self.stop_event.is_set():
+                return 0
+            while not self.stop_event.is_set():
+                if self._slots.acquire(timeout=0.5):
+                    break
+            else:
+                return 0
+            try:
+                wake = self.client.work(self.settings.wait_seconds)
+            except (Paused, Refused, TalvanError) as exc:
+                self._slots.release()
+                log.error("could not claim a wake: %s", getattr(exc, "message", exc))
+                if isinstance(exc, Refused):
+                    self.refuse(exc)
+                return 0
+            if not wake:
+                self._slots.release()
+                self.status.mark_idle()
+                return 0
+            run = str((wake.get("run") or {}).get("id") or "")
+            if not run:
+                self._slots.release()
+                return 0
+            task = str((wake.get("wake") or {}).get("task") or "")
+            log.info("claimed %s: %s", run, task[:200])
+            self._spawn(run)
+            self._join_all()
+        finally:
+            self.stop_event.set()
+            self.cancel_workers()
+            self._join_all(timeout=5)
+            self.release_lock()
+            if self._refusal:
+                self.status.set(state="refused", last_error=self._refusal, run=None)
+            else:
+                self.status.mark_idle()
             log.info("talvan seat stopped")
         return 0
 
     def _install_signals(self) -> None:
         def handler(signum, _frame):
             log.info("signal %s: finishing the current step, then stopping", signum)
+            self._stopping = True
             self.stop_event.set()
-            if self.heartbeat is not None:
-                self.heartbeat.cancel_event.set()
-            try:
-                if self.client is not None and self.status.data.get("run"):
-                    self.client.end(str(self.status.data["run"]))
-            except Exception:
-                pass
+            self.cancel_workers()
 
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:

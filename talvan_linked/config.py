@@ -22,6 +22,10 @@ DEFAULTS: dict[str, Any] = {
     "turn_idle_seconds": 180,
     "turn_first_event_seconds": 600,
     "max_steps_per_wake": 12,
+    # How many runs this seat drives at once. Each slot holds its own long-poll and its own
+    # heartbeat, so a long turn in one slot never delays a claim in another. 1 is a serial seat;
+    # the cap keeps one machine from claiming more work than it can think about.
+    "concurrency": 4,
     "model": "",
     "provider": "",
     "toolsets": "",
@@ -69,6 +73,7 @@ ENV_OVERRIDES = {
     "turn_idle_seconds": "TALVAN_TURN_IDLE",
     "turn_first_event_seconds": "TALVAN_TURN_FIRST_EVENT",
     "max_steps_per_wake": "TALVAN_MAX_STEPS",
+    "concurrency": "TALVAN_CONCURRENCY",
     "model": "TALVAN_TURN_MODEL",
     "provider": "TALVAN_TURN_PROVIDER",
     "toolsets": "TALVAN_TURN_TOOLSETS",
@@ -105,6 +110,7 @@ class Settings:
     turn_idle_seconds: int = 180
     turn_first_event_seconds: int = 600
     max_steps_per_wake: int = 12
+    concurrency: int = 4
     model: str = ""
     provider: str = ""
     toolsets: str = ""
@@ -130,6 +136,7 @@ class Settings:
         self.turn_idle_seconds = max(10, int(self.turn_idle_seconds or 180))
         self.turn_first_event_seconds = max(30, int(self.turn_first_event_seconds or 600))
         self.max_steps_per_wake = max(1, int(self.max_steps_per_wake or 12))
+        self.concurrency = max(1, min(32, int(self.concurrency or 4)))
         self.model = str(self.model or "").strip()
         self.provider = str(self.provider or "").strip()
         self.toolsets = str(self.toolsets or "").strip()

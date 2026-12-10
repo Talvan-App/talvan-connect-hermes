@@ -30,15 +30,23 @@ class MockTalvan:
         self.started: list[dict] = []
         self.receipts: dict[str, dict] = {}
         self.session: dict[str, Any] = {}
+        self.sessions: dict[str, dict] = {}
+        self.contexts: dict[str, dict] = {}
+        self._queued_seq = 0
         self.turn_scripts: list[Callable[[dict], dict]] = []
         self.server: Optional[ThreadingHTTPServer] = None
         self.port = 0
 
     # -- setup ------------------------------------------------------------
     def queue_session(self, title: str, context: str = "", transcript: str = "",
-                      tools: Optional[list] = None, steps: int = 0, step_results: bool = True) -> dict:
+                      tools: Optional[list] = None, steps: int = 0, step_results: bool = True,
+                      run_id: Optional[str] = None, session_id: Optional[str] = None) -> dict:
+        self._queued_seq += 1
+        n = self._queued_seq
+        session_id = session_id or ("ags_test" if n == 1 else f"ags_test_{n}")
+        run_id = run_id or ("agr_test" if n == 1 else f"agr_test_{n}")
         session = {
-            "id": "ags_test",
+            "id": session_id,
             "title": title,
             "steps": steps,
             "state": "working",
@@ -46,20 +54,42 @@ class MockTalvan:
             "origin": {"kind": "tracker_issue", "issue_id": "iss_1", "label": "ENG-412"},
             "state_reason": None,
         }
-        self.session = session
-        self._context = {"context": context, "transcript": transcript, "tools": tools or []}
-        run = {"id": "agr_test", "seq": 1, "state": "open", "session_id": session["id"]}
+        self.sessions[session_id] = session
+        self.contexts[session_id] = {"context": context, "transcript": transcript,
+                                     "tools": tools or []}
+        if n == 1:
+            self.session = session
+            self._context = self.contexts[session_id]
+        run = {"id": run_id, "seq": n, "state": "open", "session_id": session_id}
         self.queued.append(run)
         return run
 
-    def open_run(self) -> dict:
+    def open_run(self, run_id: str = "agr_live", session_id: Optional[str] = None) -> dict:
         """A run a previous process held, to test re-attach."""
         if not self.session:
             self.queue_session("Re-attach me")
             self.queued.clear()
-        run = {"id": "agr_live", "seq": 3, "state": "open", "session_id": self.session.get("id")}
+        run = {"id": run_id, "seq": 3, "state": "open",
+               "session_id": session_id or self.session.get("id")}
         self.runs[run["id"]] = run
         return run
+
+    # -- lookups ----------------------------------------------------------
+    def _run(self, run_id: str) -> Optional[dict]:
+        run = self.runs.get(run_id)
+        if run is None:
+            run = next((r for r in self.queued if r.get("id") == run_id), None)
+        return run
+
+    def _session(self, run_id: str) -> dict:
+        run = self._run(run_id) or {}
+        session_id = run.get("session_id") or self.session.get("id")
+        return self.sessions.get(session_id) or self.session
+
+    def _context_for(self, run_id: str) -> dict:
+        run = self._run(run_id) or {}
+        session_id = run.get("session_id") or self.session.get("id")
+        return self.contexts.get(session_id) or getattr(self, "_context", {})
 
     # -- server -----------------------------------------------------------
     def start(self) -> str:
@@ -125,7 +155,7 @@ class MockTalvan:
                         if not run:
                             return self._json(409, {"error": "This run's lease has gone; claim it again.",
                                                     "code": "run_closed"})
-                        return self._json(200, mock.context_payload())
+                        return self._json(200, mock.context_payload(run_id))
                 return self._json(404, {"error": "not found"})
 
             def do_POST(self):
@@ -139,8 +169,9 @@ class MockTalvan:
                             return self._json(204, None)
                         run = mock.queued.pop(0)
                         mock.runs[run["id"]] = run
-                        wake = {"run": run, "seq": run["seq"], "session": mock.session["id"],
-                                "agent": "agt_1", "task": mock.session["title"],
+                        session = mock._session(run["id"])
+                        wake = {"run": run, "seq": run["seq"], "session": session["id"],
+                                "agent": "agt_1", "task": session["title"],
                                 "asker": {"id": "usr_1", "name": "Priya"}, "product": "tracker",
                                 "budget": {"unit": "steps", "run_cap": 40, "left": 33},
                                 "refs": []}
@@ -161,7 +192,8 @@ class MockTalvan:
                         if verb == "heartbeat":
                             mock.heartbeats += 1
                             mock.heartbeat_bodies.append(body)
-                            return self._json(200, {"state": mock.session["state"], "reason": None,
+                            session = mock._session(run_id)
+                            return self._json(200, {"state": session.get("state"), "reason": None,
                                                     "cancel": False, "steers": []})
                         if verb == "resume":
                             mock.resumed += 1
@@ -172,7 +204,7 @@ class MockTalvan:
                             mock.runs.pop(run_id, None)
                             return self._json(200, {"ok": True})
                         if verb == "steps":
-                            return self._json(*mock.apply_step(body))
+                            return self._json(*mock.apply_step(run_id, body))
                 return self._json(404, {"error": "not found"})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -186,40 +218,43 @@ class MockTalvan:
             self.server.server_close()
 
     # -- protocol bodies ---------------------------------------------------
-    def context_payload(self) -> dict:
-        session = dict(self.session)
+    def context_payload(self, run_id: str = "agr_test") -> dict:
+        session = dict(self._session(run_id))
+        context = self._context_for(run_id)
         return {
-            "run": {"id": "agr_test"},
+            "run": {"id": run_id},
             "agent": {"id": "agt_1", "name": "Fixer", "handle": "fixer"},
             "asker": {"id": "usr_1", "name": "Priya"},
             "session": session,
-            "context": self._context.get("context", ""),
+            "context": context.get("context", ""),
             "system": "You are an agent.",
-            "transcript": self._context.get("transcript", ""),
-            "tools": self._context.get("tools", []),
+            "transcript": context.get("transcript", ""),
+            "tools": context.get("tools", []),
             "pending_calls": [],
             "budget": {"unit": "steps", "run_cap": 40, "left": 33 - int(session.get("steps") or 0)},
         }
 
-    def apply_step(self, body: dict) -> tuple[int, dict]:
+    def apply_step(self, run_id: str, body: dict) -> tuple[int, dict]:
+        session = self._session(run_id)
         step = int(body.get("step") or 0)
-        expected = int(self.session.get("steps") or 0) + 1
+        expected = int(session.get("steps") or 0) + 1
         if step != expected:
             return 400, {"error": f"This session is at step {expected - 1}; send step {expected}."}
         calls = body.get("calls") or []
-        self.steps.append({"step": step, "text": body.get("text") or "", "calls": calls})
-        self.session["steps"] = step
+        self.steps.append({"run": run_id, "step": step, "text": body.get("text") or "",
+                           "calls": calls})
+        session["steps"] = step
         results = []
         for call in calls:
             name = call.get("name")
             if name == "finish":
-                self.session["state"] = "done"
+                session["state"] = "done"
             results.append({"call_id": call.get("id"), "name": name, "ok": True,
                             "output": {"call": name, "echo": call.get("input")}})
         if not calls:
-            self.session["state"] = "done"
-        done = self.session["state"] not in ("queued", "working")
-        return 200, {"run": "agr_test", "state": self.session["state"], "reason": None,
+            session["state"] = "done"
+        done = session["state"] not in ("queued", "working")
+        return 200, {"run": run_id, "state": session["state"], "reason": None,
                      "left": 33 - step, "results": results, "changes": [], "steers": [],
                      "pending_calls": [], "done": done}
 
