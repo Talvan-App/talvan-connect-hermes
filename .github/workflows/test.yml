@@ -1,0 +1,37 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the test runner
+        run: python -m pip install --upgrade pytest
+      - name: Run the suite (no network, no model)
+        run: python -m pytest -q
+
+  manifest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      # The catalog gate is `hermes plugins validate` at the pinned commit. This job
+      # catches the cheap half (manifest parses, version and settings agree) without
+      # installing Hermes; the full probe runs in the catalog's own CI.
+      - name: Version and settings parity
+        run: python -m unittest tests.test_manifest -v

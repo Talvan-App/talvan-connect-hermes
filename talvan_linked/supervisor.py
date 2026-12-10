@@ -1,0 +1,974 @@
+"""The supervisor: one long-poll, one heartbeat, one Hermes turn per wake.
+
+Shape (docs/ai-agents-linked-runtime.md):
+
+    loop:
+      POST /work {wait_seconds:25}         -> 200 {run, wake} | 204 nothing due
+      on a wake: GET /runs/{run}           -> context, transcript, tools, pending_calls
+                 (resume committed-but-unrun calls first, if any)
+      while not done:
+          run a Hermes turn
+          POST /runs/{run}/steps {step, text, calls}
+          done? end.  not done? re-read the context and go again.
+      POST /runs/{run}/end                 -> give the run back
+
+A heartbeat thread renews the 90 s lease every 25 s while the turn is thinking,
+and is also how a person's stop/steer reaches this process.
+
+One long-poll per runtime is a server rule ("a second is 204, not a queue"), so a
+flock makes a second supervisor on this machine impossible; it exits quietly
+instead of fighting the first for work.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any, Optional
+
+from . import prompt as prompt_mod
+from . import release as release_mod
+from .config import PLUGIN_ID, Settings, load_settings
+from .hermes_turn import TurnError, rename_session, run_turn
+from .protocol import Client, Paused, Refused, RunClosed, TalvanError, Transient
+from . import secrets
+from . import __version__
+
+VERSION = __version__
+log = logging.getLogger("talvan-linked-seat")
+
+# What the person reads when a turn ends with nothing to post. An empty step is what Talvan
+# renders as "The model gave no answer" with the run failed, which tells the person nothing and
+# blames the model for what is usually a restart of the gateway mid-turn.
+EMPTY_ANSWER_TEXT = (
+    "That turn ended with an empty message, so nothing was reported as done. Nothing on this "
+    "machine was lost; the work already written to disk is there. Ask again and I'll pick it up."
+)
+UNREADABLE_BLOCK_TEXT = (
+    "I tried to ask Talvan to act, but the block holding those calls could not be read twice in "
+    "a row, so nothing was sent. The work itself stands; ask again and I'll retry the ask."
+)
+
+
+
+# --------------------------------------------------------------------------- paths
+
+def data_dir() -> Path:
+    try:
+        from plugins.plugin_storage import plugin_data_dir  # type: ignore
+
+        return Path(plugin_data_dir(PLUGIN_ID))
+    except Exception:
+        path = secrets.hermes_home() / "plugin-data" / PLUGIN_ID
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+
+def status_path() -> Path:
+    return data_dir() / "status.json"
+
+
+def lock_path() -> Path:
+    return data_dir() / "supervisor.lock"
+
+
+def log_path() -> Path:
+    return data_dir() / "talvan-seat.log"
+
+
+def configure_logging(verbose: bool = False) -> None:
+    if getattr(configure_logging, "_done", False):
+        return
+    directory = data_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    handler = RotatingFileHandler(log_path(), maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+    handler.setFormatter(formatter)
+    log.addHandler(handler)
+    stream = logging.StreamHandler()
+    stream.setFormatter(formatter)
+    stream.setLevel(logging.DEBUG if verbose else logging.INFO)
+    log.addHandler(stream)
+    log.setLevel(logging.DEBUG if verbose else logging.INFO)
+    log.propagate = False
+    configure_logging._done = True  # type: ignore[attr-defined]
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------------- the seat's own record
+
+def events_path() -> Path:
+    return data_dir() / "events.jsonl"
+
+
+def record(kind: str, **fields: Any) -> None:
+    """Append one event to ``events.jsonl``.
+
+    The log rotates and most of its lines carry no run id, and Talvan's answer to a step (results,
+    approvals, changes, budget) is received here and then dropped. This file is the durable per-run
+    record that answers "what happened, and what did Talvan do with it" without calling Talvan.
+    """
+    row = {"at": now_iso(), "kind": kind, **fields}
+    try:
+        path = events_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+    except (OSError, TypeError, ValueError):
+        pass  # a record is never worth failing a run for
+
+
+def read_events(limit: int = 200) -> list[dict]:
+    try:
+        lines = events_path().read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    out: list[dict] = []
+    for line in lines[-max(1, int(limit)):]:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+
+def pending_dir() -> Path:
+    return data_dir() / "pending"
+
+
+def write_pending(run: str, row: dict) -> Path:
+    path = pending_dir() / f"{run}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(row, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    return path
+
+
+def list_pending() -> list[dict]:
+    out: list[dict] = []
+    try:
+        files = sorted(pending_dir().glob("*.json"))
+    except OSError:
+        return out
+    for path in files:
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(row, dict):
+            row.setdefault("run", path.stem)
+            out.append(row)
+    return out
+
+
+def clear_pending() -> int:
+    try:
+        files = list(pending_dir().glob("*.json"))
+    except OSError:
+        return 0
+    for path in files:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    return len(files)
+
+
+def notify_owner(title: str, message: str) -> None:
+    """A local desktop notification. Best effort: the record on disk is the reliable channel."""
+    if sys.platform != "darwin" or os.environ.get("TALVAN_NO_NOTIFY"):
+        return
+    script = (f"display notification {json.dumps(message[:200])} "
+              f"with title {json.dumps(title[:80])}")
+    try:
+        subprocess.run(["osascript", "-e", script], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def owner_refusal(settings: Settings, ctx: dict) -> Optional[dict]:
+    """Why this wake must not run, or ``None`` when it may.
+
+    A personal seat holds the owner's files, memory and shell. Talvan fences other people's words
+    as data and gates its own tools, but it cannot gate tools it never sees: the seat's terminal,
+    files and memory are outside its reach. So the gate lives here, and it fails closed: a personal
+    seat with no owner configured runs nothing.
+
+    ``owner_id`` is the hard gate. ``owner_names`` is the fallback while the id is unknown; it
+    trusts Talvan display names, so a wake matched only by name is reported as such.
+    """
+    if not getattr(settings, "personal_agent", False):
+        return None
+    owner = str(getattr(settings, "owner_id", "") or "").strip()
+    names = [n.strip().casefold() for n in str(getattr(settings, "owner_names", "") or "").split(",") if n.strip()]
+    if not owner and not names:
+        return {"reason": "personal_agent is on and no owner is configured; nothing can be verified"}
+    asker = ctx.get("asker") or {}
+    asker_id = str(asker.get("id") or "").strip()
+    asker_name = str(asker.get("name") or "").strip()
+    if owner and asker_id and asker_id == owner:
+        return None
+    if not owner and names and asker_name.casefold() in names:
+        return None
+    return {
+        "reason": "asked by someone other than the owner",
+        "asker_id": asker_id,
+        "asker_name": asker_name,
+    }
+
+
+def guest_draft_allowed(settings: Settings, ctx: dict) -> bool:
+    """May a wake asked by somebody else run at all, so its reply can be held (release_mode=draft)?
+
+    Draft mode is not "let everyone in": it is "run the ask, and release nothing". It still needs a
+    name, because running a stranger's ask spends the owner's model budget and puts the owner's
+    machine to work. `draft_for` is that name list, and empty means nobody.
+    """
+    if getattr(settings, "release_mode", "refuse") != "draft":
+        return False
+    who = str(getattr(settings, "draft_for", "") or "").strip()
+    if not who:
+        return False
+    if "*" in [p.strip() for p in who.split(",")]:
+        return True
+    asker = ctx.get("asker") or {}
+    asker_id = str(asker.get("id") or "").strip()
+    asker_name = str(asker.get("name") or "").strip().casefold()
+    for part in who.split(","):
+        part = part.strip()
+        if part and (part == asker_id or part.casefold() == asker_name):
+            return True
+    return False
+
+
+def owner_match(settings: Settings, ctx: dict) -> str:
+    """How the asker was verified: ``id``, ``name``, ``off`` (not a personal seat) or ``none``."""
+    if not getattr(settings, "personal_agent", False):
+        return "off"
+    asker = ctx.get("asker") or {}
+    owner = str(getattr(settings, "owner_id", "") or "").strip()
+    if owner and str(asker.get("id") or "").strip() == owner:
+        return "id"
+    names = [n.strip().casefold() for n in str(getattr(settings, "owner_names", "") or "").split(",") if n.strip()]
+    if names and str(asker.get("name") or "").strip().casefold() in names:
+        return "name"
+    return "none"
+
+
+_REF_KEYS = ("identifier", "id", "approval_id", "session_id", "proposed", "status")
+
+
+def _refs(output: Any) -> dict:
+    """The handles a write returned (issue identifier, comment id, approval id, session id), so a
+    reader never has to parse them out of the truncated output or open a browser to find them."""
+    if not isinstance(output, dict):
+        return {}
+    refs: dict[str, Any] = {}
+    for k in _REF_KEYS:
+        if output.get(k) is not None and not isinstance(output.get(k), (dict, list)):
+            refs[k] = output[k]
+    for key in ("issue", "comment", "agent"):
+        sub = output.get(key)
+        if isinstance(sub, dict):
+            for k in ("identifier", "id", "handle"):
+                if sub.get(k) is not None:
+                    refs[f"{key}.{k}"] = sub[k]
+    return refs
+
+
+def _slim_results(results: Any) -> list[dict]:
+    """Talvan's answer to a step, small enough to keep: what ran, whether it worked, why not."""
+    out: list[dict] = []
+    for row in results or []:
+        if not isinstance(row, dict):
+            continue
+        output = row.get("output")
+        if output is None:
+            text = None
+        else:
+            try:
+                text = json.dumps(output, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                text = str(output)
+        out.append({
+            "call_id": row.get("call_id"),
+            "name": row.get("name"),
+            "ok": row.get("ok"),
+            "error": row.get("error"),
+            "refs": _refs(output),
+            "output": None if text is None else text[:500],
+        })
+    return out
+
+
+# --------------------------------------------------------------------------- status
+
+class Status:
+    def __init__(self) -> None:
+        self.data: dict[str, Any] = {
+            "plugin": PLUGIN_ID,
+            "version": VERSION,
+            "state": "starting",
+            "pid": os.getpid(),
+            "run": None,
+            "session": None,
+            "task": None,
+            "api_base": None,
+            "token_source": None,
+            "started_at": now_iso(),
+            "updated_at": now_iso(),
+            "last_wake_at": None,
+            "last_step_at": None,
+            "last_heartbeat_at": None,
+            "last_progress": None,
+            "last_error": None,
+            "session_state": None,
+            "turns": 0,
+            "steps": 0,
+            "heartbeats": 0,
+        }
+
+    def set(self, **values: Any) -> None:
+        self.data.update(values)
+        self.data["updated_at"] = now_iso()
+        self.write()
+
+    def write(self) -> None:
+        path = status_path()
+        tmp = path.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+def read_status() -> dict:
+    try:
+        return json.loads(status_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def pid_alive(pid: Optional[int]) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except OSError as exc:
+        return exc.errno == errno.EPERM
+    return True
+
+
+# --------------------------------------------------------------------------- heartbeat
+
+class Heartbeat(threading.Thread):
+    """Renews the lease and carries stop/steer back from Talvan."""
+
+    def __init__(self, client: Client, run: str, interval: int, status: Status):
+        super().__init__(name="talvan-heartbeat", daemon=True)
+        self.client = client
+        self.run_id = run
+        self.interval = max(1, int(interval))
+        self.status = status
+        self.stop_event = threading.Event()
+        self.cancel_event = threading.Event()
+        self._steers: list[dict] = []
+        self._lock = threading.Lock()
+        self.cancel_reason = ""
+        self._next = time.time() + self.interval
+        # What the live turn is doing: seconds gone, calls made, files touched. Set by the turn
+        # runner on each stream event, carried on the next heartbeat so the page can draw it.
+        self.progress: Optional[dict] = None
+
+    def set_progress(self, progress: Optional[dict]) -> None:
+        self.progress = progress
+
+    def run(self) -> None:
+        while not self.stop_event.wait(max(0.0, self._next - time.time())):
+            self._next = time.time() + self.interval
+            try:
+                answer = self.client.heartbeat(self.run_id, wait_seconds=0,
+                                               progress=self.progress)
+            except RunClosed as exc:
+                self.cancel_reason = str(exc.message)
+                self.cancel_event.set()
+                return
+            except Refused as exc:
+                self.cancel_reason = str(exc.message)
+                self.cancel_event.set()
+                return
+            except TalvanError as exc:
+                log.warning("heartbeat failed (%s); lease may lapse: %s", exc.status, exc.message)
+                continue
+            self.status.set(last_heartbeat_at=now_iso(), last_progress=self.progress)
+            self.status.data["heartbeats"] = int(self.status.data.get("heartbeats") or 0) + 1
+            steers = answer.get("steers") or []
+            if steers:
+                with self._lock:
+                    self._steers.extend(s for s in steers if isinstance(s, dict))
+            if answer.get("cancel"):
+                self.cancel_reason = str(answer.get("reason") or "the person stopped it")
+                self.cancel_event.set()
+                return
+
+    def take_steers(self) -> list[dict]:
+        with self._lock:
+            out, self._steers = self._steers, []
+        return out
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+
+# --------------------------------------------------------------------------- the seat
+
+class Seat:
+    def __init__(self, settings: Optional[Settings] = None, client: Optional[Client] = None,
+                 token: Optional[str] = None):
+        self.settings = settings or load_settings()
+        self._token = token
+        self._token_source = "argument" if token else None
+        self.client = client
+        self.status = Status()
+        self.stop_event = threading.Event()
+        self.heartbeat: Optional[Heartbeat] = None
+        self._lock_file = None
+
+    # -- token / client ---------------------------------------------------
+    def ensure_client(self) -> Client:
+        if self.client is not None:
+            return self.client
+        if not self._token:
+            self._token, self._token_source = secrets.read_token(data_dir())
+        self.status.set(api_base=self.settings.api_base, token_source=self._token_source)
+        self.client = Client(self.settings.api_base, self._token)
+        return self.client
+
+    # -- single instance ---------------------------------------------------
+    def acquire_lock(self, quiet: bool = False) -> bool:
+        path = lock_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(path, "a+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.seek(0)
+            other = fh.read().strip()
+            fh.close()
+            if not quiet:
+                log.info("another supervisor already holds the long-poll%s", f" (pid {other})" if other else "")
+            return False
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(os.getpid()))
+        fh.flush()
+        self._lock_file = fh
+        return True
+
+    def release_lock(self) -> None:
+        if self._lock_file is not None:
+            try:
+                fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
+                self._lock_file.close()
+            except OSError:
+                pass
+            self._lock_file = None
+        try:
+            lock_path().unlink()
+        except OSError:
+            pass
+
+    # -- context -----------------------------------------------------------
+    def context(self, run: str) -> dict:
+        ctx = self.client.context(run)  # type: ignore[union-attr]
+        pending = ctx.get("pending_calls") or []
+        if pending:
+            log.info("run %s has %d committed call(s) never run; resuming", run, len(pending))
+            out = self.client.resume(run)  # type: ignore[union-attr]
+            log.info("resume: %s", json.dumps(out)[:400])
+            ctx = self.client.context(run)  # type: ignore[union-attr]
+        return ctx
+
+    # -- one turn ----------------------------------------------------------
+    def _say_progress(self, progress: dict) -> None:
+        """What the live turn is doing, for the next heartbeat to carry to Talvan."""
+        if self.heartbeat is not None:
+            self.heartbeat.set_progress(progress)
+
+    def think(self, run: str, ctx: dict, steers: Optional[list] = None,
+              results: Optional[list] = None, step_no: int = 0) -> prompt_mod.Answer:
+        nudge = ""
+        title = str((ctx.get("session") or {}).get("title") or "Talvan session").strip()
+        pending = list_pending()
+        problem = "empty"
+        for attempt in range(3):
+            brief = prompt_mod.build_prompt(ctx, steers=steers, nudge=nudge, results=results,
+                                            pending=pending,
+                                            owner_label=self.settings.owner_label)
+            log.debug("turn brief for %s:\n%s", run, brief[:4000])
+            turn = run_turn(brief, self._turn_settings(ctx),
+                            cancel=self.heartbeat.cancel_event if self.heartbeat else None,
+                            progress=self._say_progress)
+            self.status.data["turns"] = int(self.status.data.get("turns") or 0) + 1
+            log.info("turn for %s: %d chars, %d ms, session %s", run, len(turn.text),
+                     turn.duration_ms, turn.session_id or "?")
+            record("turn.finished", run=run, step=step_no, session=turn.session_id,
+                   chars=len(turn.text), duration_ms=turn.duration_ms, events=turn.events)
+            # The turn is a real Hermes session; name it so it reads as part of one Talvan thread
+            # in the owner's session list instead of an untitled one-off.
+            if turn.session_id:
+                rename_session(turn.session_id, f"Talvan · {title} · step {step_no}")
+            try:
+                answer = prompt_mod.parse_answer(turn.text)
+            except prompt_mod.AnswerError as exc:
+                problem = "block"
+                log.warning("the turn's Talvan block was unusable (%s); asking once more", exc)
+                record("turn.unreadable_block", run=run, step=step_no, error=str(exc))
+                nudge = (f"Your Talvan block could not be read: {exc}. If you still need Talvan to "
+                         "act, end with exactly one ```talvan fenced block holding "
+                         '{"calls": [...]} and nothing after it. If you do not, answer normally '
+                         "with no block.")
+                continue
+            if answer.text.strip() or answer.calls:
+                return answer
+            # A turn that ends with an empty message posts an empty step, and Talvan shows the
+            # person "The model gave no answer" with the run failed: the seat looks broken and
+            # nobody learns why. The commonest cause is a restart that killed the turn in flight
+            # (the gateway is its own process), so one more turn usually recovers the work.
+            problem = "empty"
+            log.warning("turn for %s ended with no answer (%d chars, %d events, %.0fs, exit %s%s); "
+                        "asking once more", run, len(turn.text), turn.events,
+                        turn.duration_ms / 1000.0, turn.exit_code,
+                        f", {turn.error}" if turn.error else "")
+            record("turn.empty", run=run, step=step_no, duration_ms=turn.duration_ms,
+                   events=turn.events, exit_code=turn.exit_code, error=turn.error)
+            nudge = ("Your previous turn ended with an empty message: you said nothing and asked "
+                     "Talvan for nothing. Say now, in plain prose, what you did and where the work "
+                     "stands. If Talvan has to act, end with the one fenced ```talvan block.")
+        log.error("run %s: no answer after 3 turns (last problem: %s); posting the reason",
+                  run, problem)
+        record("turn.gave_up", run=run, step=step_no, problem=problem)
+        return prompt_mod.Answer(
+            text=(EMPTY_ANSWER_TEXT if problem == "empty" else UNREADABLE_BLOCK_TEXT), calls=[])
+
+    def _turn_settings(self, ctx: dict) -> Settings:
+        """The settings one turn runs with.
+
+        A turn somebody else asked for gets `guest_toolsets` when the owner set one, so a colleague
+        cannot reach the terminal even if the brief is ignored. Empty means the seat's own toolsets:
+        the gate and the brief are then the only guard, which is stated plainly in the docs rather
+        than pretended away.
+        """
+        if not self.settings.personal_agent or owner_match(self.settings, ctx) in ("id", "name"):
+            return self.settings
+        guest = str(getattr(self.settings, "guest_toolsets", "") or "").strip()
+        if not guest:
+            return self.settings
+        from dataclasses import replace
+        return replace(self.settings, toolsets=guest)
+
+    # -- what may leave ----------------------------------------------------
+    def grants(self) -> dict:
+        """The owner's standing grants, read fresh each time so editing the file needs no restart."""
+        path = self.settings.grants_path or str(data_dir() / "grants.json")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh) or {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            log.warning("grants file %s unreadable (%s); treating as no grants", path, exc)
+            return {}
+
+    def _save_draft(self, run: str, step_no: int, ctx: dict, verdict: dict, text: str,
+                    drew: list[str]) -> str:
+        """The reply the owner did not release, on disk, one file per draft, newest first in the log."""
+        folder = data_dir() / "drafts"
+        folder.mkdir(parents=True, exist_ok=True)
+        session = ctx.get("session") or {}
+        asker = ctx.get("asker") or {}
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        path = folder / f"{stamp}-{run[-6:]}-step{step_no}.md"
+        head = {
+            "run": run, "step": step_no, "session": session.get("id"),
+            "session_title": session.get("title"), "product": session.get("product"),
+            "asker": {"id": asker.get("id"), "name": asker.get("name")},
+            "outcome": verdict.get("outcome"), "reason": verdict.get("reason"),
+            "drew_on": drew, "held": verdict.get("held"),
+        }
+        body = ("<!-- draft\n" + json.dumps(head, indent=2, ensure_ascii=False) + "\n-->\n\n"
+                + text.strip() + "\n")
+        path.write_text(body, encoding="utf-8")
+        record("release.held", run=run, step=step_no, draft=str(path),
+               outcome=verdict.get("outcome"), held=verdict.get("held"),
+               asker_id=asker.get("id"), asker_name=asker.get("name"))
+        return str(path)
+
+    def gate_release(self, run: str, ctx: dict, session: dict,
+                     answer: "prompt_mod.Answer", step_no: int) -> "prompt_mod.Answer":
+        """Decide whether this reply may be posted to the person who asked.
+
+        The owner, an ordinary seat and a seat with no relation on the wake all pass straight
+        through: this only ever narrows what a personal seat says to somebody else, and the
+        default, in draft mode, is to hold.
+        """
+        if not self.settings.personal_agent:
+            return answer
+        if owner_match(self.settings, ctx) in ("id", "name", "off"):
+            return answer
+        asker = ctx.get("asker") or {}
+        drew, text = release_mod.parse_drew_on(answer.text)
+        verdict = release_mod.release(
+            drew,
+            session.get("scope") or [],
+            grants=release_mod.grants_for_asker(self.grants(), str(asker.get("id") or ""),
+                                                str(asker.get("name") or "")),
+            kind=str((ctx.get("intent") or {}).get("kind") or ""),
+            ceiling=session.get("ceiling") or [],
+        )
+        record("release.decided", run=run, step=step_no, outcome=verdict.get("outcome"),
+               reason=verdict.get("reason"), drew_on=drew, held=verdict.get("held"),
+               relation=session.get("asker_relation"))
+        if verdict["outcome"] == "send":
+            return prompt_mod.Answer(text=text, calls=answer.calls)
+        if verdict["outcome"] == "summarise":
+            # The brief already asked for summary-only; keep the body and drop any call that
+            # would act on behalf of somebody with no standing to ask for it.
+            return prompt_mod.Answer(text=text, calls=answer.calls)
+        where = self._save_draft(run, step_no, ctx, verdict, text, drew)
+        log.info("run %s step %d: holding a reply to %s (%s); draft %s", run, step_no,
+                 asker.get("name") or asker.get("id") or "a colleague", verdict["reason"], where)
+        return prompt_mod.Answer(
+            text=release_mod.deflect_text(
+                verdict["outcome"], release_mod.deflect_line(self.settings.owner_label)) or text,
+            calls=[])
+
+    # -- one run -----------------------------------------------------------
+    def _fail_turn(self, run: str, exc: TurnError, session: dict) -> None:
+        """A turn that could not finish: post what it produced, then say why it stopped.
+
+        The answer, the reasoning and the list of changes are the expensive part; the issue's
+        failure was that a stopped turn threw all of it away. A partial answer goes as the next
+        step, and `/end {error}` fails the session naming the reason, so nothing is silent.
+        """
+        text = (exc.partial or "").strip()
+        if text:
+            step_no = int(session.get("steps") or 0) + 1
+            # The text is a message, so a text-only step ends the session. Say in that same step
+            # why it stopped, or the person reads half an answer as a finished one.
+            body = (f"{text}\n\n**Stopped before finishing:** {exc}. Above is the work it had "
+                    "done; ask again to continue.")
+            try:
+                out = self.client.step(run, step_no, body, [])  # type: ignore[union-attr]
+                self.status.data["steps"] = int(self.status.data.get("steps") or 0) + 1
+                self.status.set(last_step_at=now_iso(),
+                                session_state=out.get("state") or "working")
+                if out.get("done"):
+                    self.status.set(last_error=str(exc))
+                    return  # the step and its reason are on the trace
+            except TalvanError as stop:
+                log.warning("run %s: could not post the stopped turn's work: %s", run, stop.message)
+        self.status.set(last_error=str(exc))
+        try:
+            self.client.end(run, error=str(exc))  # type: ignore[union-attr]
+        except TalvanError as stop:
+            log.debug("end %s with an error: %s", run, stop.message)
+
+    def _refuse(self, run: str, ctx: dict, session: dict, refusal: dict) -> None:
+        """A wake from someone who is not the owner: nothing runs, and nobody is left guessing.
+
+        The ask is queued on disk for the owner, a local notification says so, and the session gets
+        one honest line. No turn happens, so no file, memory or shell on this machine is touched.
+        """
+        asker = ctx.get("asker") or {}
+        row = {
+            "run": run,
+            "session": session.get("id"),
+            "task": str(session.get("title") or "")[:400],
+            "asker_id": refusal.get("asker_id") or asker.get("id"),
+            "asker_name": refusal.get("asker_name") or asker.get("name"),
+            "reason": refusal.get("reason"),
+            "product": session.get("product"),
+            "origin": session.get("origin"),
+            "at": now_iso(),
+        }
+        path = write_pending(run, row)
+        record("run.refused", **row)
+        log.warning("run %s refused (%s; asker %s); queued for the owner at %s", run,
+                    refusal.get("reason"), row.get("asker_name") or row.get("asker_id") or "?", path)
+        notify_owner("Talvan seat: an ask needs your approval",
+                     f"{row.get('asker_name') or 'Someone'} asked: {row['task'][:120]}")
+        text = ("I am a personal agent, so I only act on asks from the person I belong to. Nothing "
+                "has been done. This ask has been passed to them to approve.")
+        try:
+            step_no = int(session.get("steps") or 0) + 1
+            out = self.client.step(run, step_no, text, [])  # type: ignore[union-attr]
+            self.status.set(last_step_at=now_iso(),
+                            session_state=out.get("state") or "working")
+        except TalvanError as exc:
+            log.warning("run %s: could not post the refusal: %s", run, exc.message)
+        self.status.set(last_error=f"refused: {refusal.get('reason')}")
+
+    def drive(self, run: str) -> None:
+        assert self.client is not None
+        self.heartbeat = Heartbeat(self.client, run, self.settings.heartbeat_seconds, self.status)
+        self.heartbeat.start()
+        results: Optional[list] = None
+        steps = 0
+        try:
+            ctx = self.context(run)
+            session = ctx.get("session") or {}
+            agent = ctx.get("agent") or {}
+            asker = ctx.get("asker") or {}
+            self.status.set(state="working", run=run, session=session.get("id"),
+                            task=session.get("title"), agent=agent.get("name"))
+            record("run.claimed", run=run, session=session.get("id"), task=session.get("title"),
+                   asker_id=asker.get("id"), asker_name=asker.get("name"),
+                   verified=owner_match(self.settings, ctx))
+            refusal = (None if guest_draft_allowed(self.settings, ctx)
+                       else owner_refusal(self.settings, ctx))
+            if refusal:
+                self._refuse(run, ctx, session, refusal)
+                return
+            if owner_match(self.settings, ctx) == "name":
+                log.warning("run %s: the asker was matched by display name; set owner_id to "
+                            "this asker's id (%s) for a hard gate", run, asker.get("id") or "?")
+            while not self.stop_event.is_set() and not self.heartbeat.cancel_event.is_set():
+                if steps >= self.settings.max_steps_per_wake:
+                    log.warning("run %s asked for %d steps in one wake; leaving the rest", run, steps)
+                    break
+                try:
+                    answer = self.think(run, ctx, steers=self.heartbeat.take_steers(), results=results)
+                except TurnError as exc:
+                    if self.heartbeat.cancel_event.is_set():
+                        log.info("run %s: the turn was stopped (%s)", run, self.heartbeat.cancel_reason)
+                        return
+                    log.error("run %s: %s", run, exc)
+                    self._fail_turn(run, exc, session)
+                    return
+                step_no = int(session.get("steps") or 0) + 1
+                answer = self.gate_release(run, ctx, session, answer, step_no)
+                log.info("posting step %d for %s (%d call(s))", step_no, run, len(answer.calls))
+                answer_out = self.client.step(run, step_no, answer.text, answer.calls)
+                record("step.posted", run=run, step=step_no, chars=len(answer.text),
+                       calls=[{"name": c.get("name"), "why": c.get("why")} for c in answer.calls])
+                record("step.answered", run=run, step=step_no, state=answer_out.get("state"),
+                       done=answer_out.get("done"), left=answer_out.get("left"),
+                       results=_slim_results(answer_out.get("results")),
+                       changes=answer_out.get("changes"), steers=answer_out.get("steers"))
+                self.status.data["steps"] = int(self.status.data.get("steps") or 0) + 1
+                self.status.set(last_step_at=now_iso(),
+                                session_state=answer_out.get("state") or "working")
+                results = answer_out.get("results") or None
+                extra = answer_out.get("steers") or []
+                if extra:
+                    with self.heartbeat._lock:  # noqa: SLF001 - same object, deliberate
+                        self.heartbeat._steers.extend(s for s in extra if isinstance(s, dict))
+                if answer_out.get("state") == "stopped":
+                    log.info("run %s stopped: %s", run, answer_out.get("reason"))
+                if answer_out.get("done"):
+                    log.info("run %s done (%s)", run, answer_out.get("state"))
+                    return
+                if not answer.calls:
+                    # A turn with no calls ends the session; if Talvan still says not done,
+                    # stop rather than spin. The next wake will pick it up.
+                    log.warning("run %s: no calls and not done (%s); giving the run back",
+                                run, answer_out.get("state"))
+                    return
+                steps += 1
+                ctx = self.context(run)
+                session = ctx.get("session") or session
+        finally:
+            if self.heartbeat is not None:
+                self.heartbeat.stop()
+            if self.heartbeat is not None and self.heartbeat.cancel_reason:
+                log.info("run %s ended early: %s", run, self.heartbeat.cancel_reason)
+            record("run.ended", run=run, steps=steps,
+                   session_state=self.status.data.get("session_state"),
+                   cancelled=self.heartbeat.cancel_reason if self.heartbeat else "")
+            self.heartbeat = None
+            self.status.set(state="idle", run=None)
+            try:
+                self.client.end(run)
+            except TalvanError as exc:
+                log.debug("end %s: %s", run, exc.message)
+
+    # -- re-attach ---------------------------------------------------------
+    def reattach(self) -> bool:
+        assert self.client is not None
+        try:
+            runs = self.client.open_runs()
+        except TalvanError as exc:
+            log.warning("could not list open runs: %s", exc.message)
+            return False
+        drove = False
+        for row in runs:
+            run = str(row.get("id") or "")
+            if not run or self.stop_event.is_set():
+                continue
+            log.info("re-attaching to open run %s (seq %s)", run, row.get("seq"))
+            drove = True
+            try:
+                self.drive(run)
+            except RunClosed as exc:
+                log.info("run %s is gone: %s", run, exc.message)
+            except Refused:
+                raise
+            except TalvanError as exc:
+                log.warning("run %s failed: %s", run, exc.message)
+        return drove
+
+    # -- the loop ----------------------------------------------------------
+    def run_forever(self, once: bool = False) -> int:
+        configure_logging()
+        if not self.acquire_lock():
+            if once:
+                return 0
+            # The boot agent is the durable owner; a second copy (a manual run, a restart
+            # that overlapped) waits instead of exiting, and takes over the moment the
+            # holder goes away. Neither ever double-polls Talvan.
+            log.info("waiting for the other supervisor to finish")
+            while not self.stop_event.wait(15):
+                if self.acquire_lock(quiet=True):
+                    log.info("the other supervisor is gone; taking the long-poll")
+                    break
+            else:
+                return 0
+        self._install_signals()
+        try:
+            self.ensure_client()
+        except secrets.TokenError as exc:
+            log.error("%s", exc)
+            self.status.set(state="no_token", last_error=str(exc))
+            if once:
+                return 4
+            # A token can arrive while we wait (hermes talvan token); keep the seat parked.
+            while not self.stop_event.wait(60):
+                try:
+                    self.ensure_client()
+                    break
+                except secrets.TokenError:
+                    continue
+        self.status.set(state="idle" if self.client else "no_token")
+        log.info("talvan seat up: %s as %s", self.settings.api_base, self._token_source)
+
+        backoff = 1
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    if self.reattach():
+                        backoff = 1
+                        continue
+                except Refused as exc:
+                    log.error("Talvan refused this token (%s). Re-link the seat and paste the new "
+                              "token with `hermes talvan token`.", exc.message)
+                    self.status.set(state="refused", last_error=exc.message)
+                    return 0
+                try:
+                    wake = self.client.work(self.settings.wait_seconds)  # type: ignore[union-attr]
+                except Paused as exc:
+                    log.warning("the seat is paused (%s); waiting 60s", exc.message)
+                    self.status.set(state="paused", last_error=exc.message)
+                    self.stop_event.wait(60)
+                    continue
+                except Refused as exc:
+                    log.error("Talvan refused this token (%s). Re-link the seat and paste the new "
+                              "token with `hermes talvan token`.", exc.message)
+                    self.status.set(state="refused", last_error=exc.message)
+                    return 0
+                except Transient as exc:
+                    log.warning("long-poll failed (%s); retrying in %ds", exc.message, backoff)
+                    self.status.set(state="error", last_error=exc.message)
+                    self.stop_event.wait(backoff)
+                    backoff = min(30, backoff * 2)
+                    continue
+                except TalvanError as exc:
+                    log.error("long-poll refused: %s", exc.message)
+                    self.status.set(state="error", last_error=exc.message)
+                    self.stop_event.wait(30)
+                    continue
+                backoff = 1
+                if not wake:
+                    self.status.set(state="idle", run=None)
+                    if once:
+                        return 0
+                    continue
+                run = str((wake.get("run") or {}).get("id") or "")
+                task = str((wake.get("wake") or {}).get("task") or "")
+                if not run:
+                    log.warning("a wake without a run; ignoring")
+                    continue
+                self.status.set(last_wake_at=now_iso(), run=run, task=task)
+                log.info("claimed %s: %s", run, task[:200])
+                try:
+                    self.drive(run)
+                except RunClosed as exc:
+                    log.info("run %s was closed under us: %s", run, exc.message)
+                except Refused as exc:
+                    log.error("token refused mid-run (%s)", exc.message)
+                    self.status.set(state="refused", last_error=exc.message)
+                    return 0
+                except (TurnError, TalvanError) as exc:
+                    log.error("run %s failed: %s", run, exc)
+                    if getattr(exc, "stderr", ""):
+                        log.error("turn stderr:\n%s", exc.stderr)  # type: ignore[attr-defined]
+                    self.status.set(state="error", last_error=str(exc), run=None)
+                    try:
+                        if isinstance(exc, TurnError):
+                            self.client.end(run, error=str(exc))  # type: ignore[union-attr]
+                        else:
+                            self.client.end(run)  # type: ignore[union-attr]
+                    except TalvanError:
+                        pass
+                    self.stop_event.wait(2)
+                if once:
+                    return 0
+        finally:
+            self.release_lock()
+            if self.status.data.get("state") not in ("refused",):
+                self.status.set(state="stopped", run=None)
+            else:
+                self.status.set(run=None)
+            log.info("talvan seat stopped")
+        return 0
+
+    def _install_signals(self) -> None:
+        def handler(signum, _frame):
+            log.info("signal %s: finishing the current step, then stopping", signum)
+            self.stop_event.set()
+            if self.heartbeat is not None:
+                self.heartbeat.cancel_event.set()
+            try:
+                if self.client is not None and self.status.data.get("run"):
+                    self.client.end(str(self.status.data["run"]))
+            except Exception:
+                pass
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+
+
+def main(once: bool = False, verbose: bool = False) -> int:
+    settings = load_settings()
+    configure_logging(verbose)
+    return Seat(settings).run_forever(once=once)

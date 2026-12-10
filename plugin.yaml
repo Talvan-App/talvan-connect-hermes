@@ -1,0 +1,128 @@
+name: talvan-linked-seat
+version: "0.2.0"
+label: Talvan Connect
+manifest_version: 2
+description: Run a Talvan agent seat on this machine — one outbound long-poll, a 25 s heartbeat, and a real Hermes turn per wake. Talvan keeps the work and the record; this Mac does the thinking.
+author: Nathan Maxwell
+kind: standalone
+license: MIT
+homepage: https://github.com/Talvan-App/talvan-connect-hermes
+requires_hermes: ">=0.23.0"
+tags: [talvan, agent, runtime, connector, linked-seat]
+python_dependencies: []
+provides_tools:
+  - talvan_status
+provides_hooks: []
+capabilities: []
+requires_env: []
+config_schema:
+  api_base:
+    type: str
+    default: "https://api.talvan.app"
+    label: Talvan API base
+    description: "Where the linked-seat routes live. No trailing /v1."
+  token:
+    type: secret
+    env: TALVAN_RUNTIME_TOKEN
+    label: Runtime token
+    description: "The tvr_ token minted by POST /v1/ai-agents/{id}/runtime. Stored in the profile .env."
+  wait_seconds:
+    type: int
+    default: 25
+    label: Long-poll seconds
+    description: "POST /work wait. Talvan caps it at 25."
+  heartbeat_seconds:
+    type: int
+    default: 25
+    label: Heartbeat seconds
+    description: "Lease renew interval while a run is held. Talvan's lease is 90 s."
+  turn_timeout_seconds:
+    type: int
+    default: 3600
+    label: Turn ceiling
+    description: "Hard ceiling for one Hermes turn (TALVAN_TURN_TIMEOUT). A turn that keeps making calls is left to finish up to here."
+  turn_idle_seconds:
+    type: int
+    default: 180
+    label: Turn idle limit
+    description: "Stop a turn after this many seconds with no stream event (TALVAN_TURN_IDLE). The answer is posted and the session says why."
+  turn_first_event_seconds:
+    type: int
+    default: 600
+    label: First event allowance
+    description: "How long a cold model load or a long prompt may take to send its first byte (TALVAN_TURN_FIRST_EVENT)."
+  max_steps_per_wake:
+    type: int
+    default: 12
+    label: Steps per wake
+    description: "Safety stop for a wake that keeps asking for Talvan actions."
+  model:
+    type: str
+    default: ""
+    label: Turn model
+    description: "Model for the Hermes turn. Empty inherits the profile's default."
+  provider:
+    type: str
+    default: ""
+    label: Turn provider
+    description: "Provider for the Hermes turn. Empty inherits the profile's default."
+  toolsets:
+    type: str
+    default: ""
+    label: Toolsets
+    description: "Comma-separated toolset list for the turn. Empty uses the profile's tools."
+  cwd:
+    type: str
+    default: ""
+    label: Working directory
+    description: "Where the turn runs. Empty uses this profile's home."
+  personal_agent:
+    type: bool
+    default: false
+    label: Personal agent
+    description: "On for a seat that holds the owner's files, memory and shell: a wake asked by anyone but the owner is refused, queued for the owner and answered with one honest line. No turn runs."
+  owner_id:
+    type: str
+    default: ""
+    label: Owner id
+    description: "The Talvan person id of the owner (the `asker.id` a wake carries). The hard gate. Every wake records its asker id in events.jsonl, so pin this after the first run."
+  owner_names:
+    type: str
+    default: ""
+    label: Owner names
+    description: "Comma-separated display names, used only while owner_id is empty. A name is weaker than an id; set owner_id for a hard gate."
+  owner_display_name:
+    type: str
+    default: ""
+    label: Owner display name
+    description: "How the owner is named to a colleague when a reply is held (\"I can pass that to …\"). Empty reads as \"the owner\"."
+  labels_db:
+    type: str
+    default: ""
+    label: Scope labels database
+    description: "Optional SQLite sidecar of page scope labels (slug, scope, sensitivity). Empty means labels come only from Talvan's session scope, and a reply that declares an unlabelled page is held."
+  release_mode:
+    type: str
+    default: "refuse"
+    label: Non-owner asks
+    description: "refuse (default): a wake from anyone but the owner runs nothing and is queued for the owner. draft: it runs with the owner's context, and the reply is held unless scope labels release it."
+  draft_for:
+    type: str
+    default: ""
+    label: Who may wake a draft seat
+    description: "Ids or display names, comma-separated; * means everyone whose ask reaches the seat. Empty (default) means nobody, so draft mode ships closed."
+  guest_toolsets:
+    type: str
+    default: ""
+    label: Guest toolsets
+    description: "Optional comma-separated toolset list for a turn somebody else asked for (e.g. web,memory). Empty uses the seat's own toolsets."
+  grants_path:
+    type: str
+    default: ""
+    label: Grants file
+    description: "Standing grants keyed by asker: {\"grants\": [{\"person_id\": \"usr_…\", \"kinds\": [], \"labels\": [\"project:…\"], \"until\": \"YYYY-MM-DD\"}]}. Empty reads plugin-data/grants.json."
+  session_source:
+    type: str
+    default: "cli"
+    label: Session source
+    description: "The --source label for each turn's Hermes session. 'cli' puts the seat's turns beside the owner's own chats; 'oneshot' or 'tool' hide them from human session lists. Hermes refuses a label outside its own vocabulary (it dropped 'local' in 2026.9.24), so the seat falls back through cli → oneshot → tool when a gateway refuses the configured one."

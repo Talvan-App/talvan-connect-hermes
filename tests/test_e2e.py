@@ -1,0 +1,281 @@
+"""End-to-end: the seat against a mock Talvan, driven by a stand-in Hermes turn.
+
+Proves the parts the task names: one long-poll, a heartbeat while thinking, a
+normal turn per wake, the answer posted as ``{step, text}``, actions asked for in
+``calls`` with a why, the loop continuing while ``done`` is false, re-attach after
+a restart, and a refused token parking the seat instead of looping.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from mock_talvan import MockTalvan  # noqa: E402
+from talvan_linked.config import Settings  # noqa: E402
+from talvan_linked.supervisor import Seat  # noqa: E402
+
+HERE = Path(__file__).parent
+FAKE = f"{sys.executable} {HERE / 'fake_hermes.py'}"
+
+
+class SeatCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.env_backup = dict(os.environ)
+        os.environ["HERMES_HOME"] = str(self.home)
+        os.environ["TALVAN_TURN_CMD"] = FAKE
+        os.environ["TALVAN_FAKE_LOG"] = str(self.home / "briefs.log")
+        os.environ["TALVAN_FAKE_ANSWERS"] = str(self.home / "answers.json")
+        os.environ["TALVAN_FAKE_SLEEP"] = "0"
+        self.mock = MockTalvan()
+        self.base = self.mock.start()
+
+    def tearDown(self):
+        self.mock.stop()
+        os.environ.clear()
+        os.environ.update(self.env_backup)
+        self.tmp.cleanup()
+
+    def seat(self, **overrides) -> Seat:
+        values = dict(api_base=self.base, wait_seconds=1, heartbeat_seconds=5,
+                      turn_timeout_seconds=60, max_steps_per_wake=6)
+        values.update(overrides)
+        return Seat(Settings(**values), token=self.mock.token)
+
+    def answers(self, *texts):
+        (self.home / "answers.json").write_text(json.dumps(list(texts)), encoding="utf-8")
+
+    def briefs(self) -> str:
+        try:
+            return (self.home / "briefs.log").read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
+
+class OneTextAnswer(SeatCase):
+    def test_a_wake_runs_a_turn_and_posts_the_answer_as_the_next_step(self):
+        self.mock.queue_session("Fix the failing import in ENG-412",
+                                context="You are Fixer.", transcript="Priya: fix ENG-412")
+        self.answers("The import fails on a missing header row. Fixed on fix/eng-412.")
+
+        code = self.seat().run_forever(once=True)
+
+        self.assertEqual(code, 0)
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["step"], 1)
+        self.assertEqual(steps[0]["calls"], [])
+        self.assertIn("missing header row", steps[0]["text"])
+        self.assertIn("Fix the failing import in ENG-412", self.briefs())
+        self.assertIn("Priya: fix ENG-412", self.briefs())
+        self.assertIn("agr_test", self.mock.ended)
+        self.assertEqual(self.mock.heartbeats, 0, "a fast turn needs no heartbeat")
+
+    def test_the_seat_reports_it_drove_the_run(self):
+        self.mock.queue_session("Say hello")
+        self.answers("Hello.")
+        seat = self.seat()
+        seat.run_forever(once=True)
+        status = json.loads((self.home / "plugin-data" / "talvan-linked-seat" / "status.json").read_text())
+        self.assertEqual(status["steps"], 1)
+        self.assertEqual(status["turns"], 1)
+        self.assertTrue(status["last_step_at"])
+        self.assertEqual(status["token_source"], "argument")
+
+
+class CallsThenAnswer(SeatCase):
+    def test_a_talvan_action_is_asked_for_with_a_why_and_the_loop_continues(self):
+        self.mock.queue_session("Comment on ENG-412 and close it")
+        self.answers(
+            'I checked the branch.\n```talvan\n'
+            '{"calls": [{"name": "tracker_add_comment", "input": {"issue_id": "iss_1", "body": "Header fixed."},'
+            ' "why": "Leave the fix where the report is."}]}\n```',
+            "Commented on ENG-412. It can be closed now.",
+        )
+
+        self.seat().run_forever(once=True)
+
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 2, "the seat must continue while done is false")
+        self.assertEqual(steps[0]["step"], 1)
+        self.assertEqual(steps[0]["calls"][0]["name"], "tracker_add_comment")
+        self.assertEqual(steps[0]["calls"][0]["why"], "Leave the fix where the report is.")
+        self.assertEqual(steps[1]["step"], 2)
+        self.assertEqual(steps[1]["calls"], [])
+        self.assertIn("Commented on ENG-412", steps[1]["text"])
+        # The second brief must carry the result Talvan returned.
+        self.assertIn("Results of the action", self.briefs())
+        self.assertIn("tracker_add_comment", self.briefs())
+
+
+class HeartbeatWhileThinking(SeatCase):
+    def test_the_lease_is_renewed_while_the_turn_thinks(self):
+        os.environ["TALVAN_FAKE_SLEEP"] = "2.6"
+        self.mock.queue_session("Slow question")
+        self.answers("Answered slowly.")
+        self.seat(heartbeat_seconds=1).run_forever(once=True)
+        self.assertGreaterEqual(self.mock.heartbeats, 2, "heartbeat every interval while working")
+
+    def test_the_heartbeat_says_how_long_and_how_much_work(self):
+        # Two tool calls, each naming a file, then a slow answer: the heartbeat a person's page
+        # reads should already say "2 calls · 2 files" rather than nothing.
+        os.environ["TALVAN_FAKE_TOOLS"] = json.dumps([
+            {"name": "read_file", "input": {"path": "crates/a.rs"}},
+            {"name": "write_file", "input": {"path": "crates/b.rs"}},
+        ])
+        os.environ["TALVAN_FAKE_SLEEP"] = "2.2"
+        self.mock.queue_session("Long implementation turn")
+        self.answers("Done, both files.")
+        self.seat(heartbeat_seconds=1).run_forever(once=True)
+
+        said = [b.get("progress") for b in self.mock.heartbeat_bodies if b.get("progress")]
+        self.assertTrue(said, f"a heartbeat carried progress: {self.mock.heartbeat_bodies}")
+        self.assertTrue(any(p.get("calls", 0) >= 2 for p in said), said)
+        self.assertTrue(any(p.get("files") == 2 for p in said), said)
+        self.assertTrue(any(p.get("elapsed_seconds", 0) >= 1 for p in said), said)
+
+
+class TurnLimitsStopSilenceNotWork(SeatCase):
+    def test_a_turn_that_goes_quiet_is_stopped_and_says_why(self):
+        os.environ["TALVAN_FAKE_TOOLS"] = json.dumps([{"name": "read_file", "input": {"path": "a.py"}}])
+        os.environ["TALVAN_FAKE_SLEEP"] = "5"
+        self.mock.queue_session("A model that stopped answering")
+        self.answers("never arrives")
+        started = time.time()
+        self.seat(turn_idle_seconds=1, turn_first_event_seconds=30,
+                  heartbeat_seconds=1).run_forever(once=True)
+        self.assertLess(time.time() - started, 4.5, "the idle limit, not the sleep, ended it")
+        self.assertEqual(self.mock.step_bodies(), [], "nothing was produced to post")
+        error = self.mock.ended_bodies[-1].get("error")
+        self.assertIn("sent nothing for 1s", error)
+
+    def test_a_turn_that_keeps_talking_is_left_to_finish(self):
+        os.environ["TALVAN_FAKE_CHUNKS"] = "6"
+        os.environ["TALVAN_FAKE_CHUNK_SLEEP"] = "0.4"
+        self.mock.queue_session("A slow but live model")
+        self.answers("Six pieces, each within the idle limit.")
+        self.seat(turn_idle_seconds=1, turn_first_event_seconds=30).run_forever(once=True)
+
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["text"], "Six pieces, each within the idle limit.")
+        self.assertEqual(self.mock.ended_bodies[-1], {}, "a finished turn ends politely")
+
+    def test_what_a_stopped_turn_produced_is_posted_before_the_error(self):
+        os.environ["TALVAN_FAKE_CHUNKS"] = "2"
+        os.environ["TALVAN_FAKE_CHUNK_SLEEP"] = "3"
+        self.mock.queue_session("Half an answer")
+        self.answers("The first half of the reasoning.")
+        self.seat(turn_idle_seconds=1, turn_first_event_seconds=30).run_forever(once=True)
+
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1, "the partial work is not thrown away")
+        self.assertTrue(steps[0]["text"])
+        self.assertIn("The first half", steps[0]["text"])
+        self.assertIn("sent nothing for 1s", steps[0]["text"])
+        self.assertIn("Stopped before finishing", steps[0]["text"])
+
+    def test_the_hard_ceiling_still_bounds_a_turn(self):
+        os.environ["TALVAN_FAKE_SLEEP"] = "5"
+        self.mock.queue_session("A turn past the ceiling")
+        self.answers("too late")
+        self.seat(turn_timeout_seconds=1, turn_idle_seconds=30,
+                  turn_first_event_seconds=30).run_forever(once=True)
+        self.assertIn("ceiling", self.mock.ended_bodies[-1].get("error"))
+
+
+class ReAttach(SeatCase):
+    def test_a_restart_re_attaches_to_an_open_run_instead_of_waiting(self):
+        self.mock.queue_session("Half-finished work")
+        self.mock.queued.clear()
+        run = self.mock.open_run()
+        self.mock.runs[run["id"]] = run
+        self.answers("Picking up where the last process stopped.")
+
+        self.seat().run_forever(once=True)
+
+        self.assertEqual(len(self.mock.step_bodies()), 1)
+        self.assertIn("/v1/ai-agent-runtime/runs", self.mock.paths())
+        self.assertIn("agr_live", self.mock.ended)
+
+
+class EmptyAnswer(SeatCase):
+    """A turn that says nothing must not become an empty step ("The model gave no answer")."""
+
+    def test_a_turn_with_no_answer_is_asked_again_and_the_second_one_is_posted(self):
+        self.mock.queue_session("Keep going with this")
+        self.answers("", "The queue drains in the worker; nothing else was left to change.")
+
+        self.seat().run_forever(once=True)
+
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1)
+        self.assertIn("drains in the worker", steps[0]["text"])
+        self.assertIn("empty message", self.briefs(), "the retry must say why it is being asked")
+
+    def test_three_empty_turns_post_one_honest_line_instead_of_a_blank_step(self):
+        self.mock.queue_session("Keep going with this")
+        self.answers("", "", "")
+
+        self.seat().run_forever(once=True)
+
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1)
+        self.assertTrue(steps[0]["text"].strip(), "an empty step is what Talvan cannot explain")
+        self.assertEqual(steps[0]["calls"], [])
+
+
+class SourceNegotiation(SeatCase):
+    """A gateway update can drop a session source; a turn must not die because of the label."""
+
+    def test_a_refused_source_falls_back_and_the_turn_still_runs(self):
+        self.mock.queue_session("Keep going with this")
+        self.answers("Done, under a source this gateway accepts.")
+        os.environ["TALVAN_FAKE_FAIL_SOURCE"] = "local"
+        try:
+            self.seat(session_source="local").run_forever(once=True)
+        finally:
+            os.environ.pop("TALVAN_FAKE_FAIL_SOURCE", None)
+
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1)
+        self.assertIn("source this gateway accepts", steps[0]["text"])
+        briefs = self.briefs()
+        self.assertIn("===SOURCE local===", briefs, "the configured source was tried first")
+        self.assertIn("===SOURCE cli===", briefs, "then the fallback ran the turn")
+
+
+class RefusedToken(SeatCase):
+    def test_a_refused_token_parks_the_seat(self):
+        seat = self.seat()
+        self.mock.token = "tvr_other"  # the mock now refuses the seat's token
+        code = seat.run_forever(once=True)
+        self.assertEqual(code, 0)
+        status = json.loads((self.home / "plugin-data" / "talvan-linked-seat" / "status.json").read_text())
+        self.assertEqual(status["state"], "refused")
+        self.assertIn("unauthorized", status["last_error"])
+
+
+class SingleLongPoll(SeatCase):
+    def test_a_second_supervisor_refuses_to_double_poll(self):
+        self.mock.queue_session("Only once")
+        self.answers("Done.")
+        first = self.seat()
+        self.assertTrue(first.acquire_lock())
+        try:
+            second = self.seat()
+            self.assertFalse(second.acquire_lock())
+        finally:
+            first.release_lock()
+
+
+if __name__ == "__main__":
+    unittest.main()

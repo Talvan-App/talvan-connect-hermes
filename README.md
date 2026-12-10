@@ -1,0 +1,314 @@
+# Talvan Connect for Hermes
+
+Run a **Talvan agent seat** on your machine. Talvan keeps the work and the
+record; this machine does the thinking.
+
+The plugin holds one outbound long-poll for work, renews the run's lease every
+25 seconds, and for each wake runs an ordinary [Hermes](https://hermes-agent.nousresearch.com)
+turn — your tools, your memory, your model — then posts the answer back as the
+next step. Talvan still runs every tool call itself, as the person who asked, at
+their levels. There is no second tool runner here and no one else's credential.
+
+```
+POST /v1/ai-agent-runtime/work {wait_seconds:25}   → 200 {run, wake} | 204
+GET  /v1/ai-agent-runtime/runs/{run}               → context, transcript, tools, pending_calls
+POST /v1/ai-agent-runtime/runs/{run}/heartbeat     → {state, cancel, steers}   (every 25 s)
+POST /v1/ai-agent-runtime/runs/{run}/steps         → {step, text, calls} → {results, state, done}
+POST /v1/ai-agent-runtime/runs/{run}/end           → give the run back ({error} fails it)
+GET  /v1/ai-agent-runtime/runs                     → open runs, to re-attach after a restart
+```
+
+- Plugin id: `talvan-linked-seat` (shown as **Talvan Connect**)
+- Version: 0.2.0 · MIT · Python standard library only
+- Requires Hermes ≥ 0.23 (developed against 0.23.6) and `plugins.isolation: in_process` (the `hermes talvan`
+  command does not exist under plugin-host isolation)
+- macOS for the boot agent (launchd); on Linux run the loop under systemd
+
+## Install
+
+```bash
+hermes plugins install Talvan-App/talvan-connect-hermes
+hermes plugins enable talvan-linked-seat
+```
+
+Installing is not enabling: a plugin outside `plugins.enabled` is never loaded.
+Then give it a token:
+
+```bash
+hermes talvan token            # hidden prompt; writes TALVAN_RUNTIME_TOKEN, mode 0600
+hermes talvan doctor           # token + where it lives, the seat, the turn argv
+hermes talvan doctor --turn-check   # also runs one tiny Hermes turn
+```
+
+Mint the token in Talvan with **Agent → Where it runs → Connect this Mac**
+(the desktop app trades a ten-minute code for the token), or with
+`POST /v1/ai-agents/{id}/runtime {"name": "My MacBook"}` as a person who is an
+admin of every product the seat works in. It is shown once.
+
+Run it on boot (macOS):
+
+```bash
+hermes talvan install-boot     # writes the LaunchAgent, bootstraps it, and verifies it runs
+```
+
+`install-boot` does not trust `launchctl bootstrap`'s exit code: after loading it
+polls `launchctl print` until the job has a pid, then waits until the seat's own
+status file is written by **that** pid. If either check fails it exits non-zero
+with launchd's words and the log tail. The plist carries no token — only
+`HERMES_HOME`, `HERMES_PROFILE` and `PATH`; the process reads the profile's 0600
+`.env` itself, so rotating the token does not touch the job.
+
+On Linux or another host, run `hermes talvan run` under your own supervisor:
+
+```ini
+[Service]
+ExecStart=%h/.local/bin/hermes talvan run
+Restart=always
+Environment=HERMES_HOME=%h/.hermes
+```
+
+## Personal agents: only the owner's asks run
+
+A seat that holds the owner's files, memory and shell must act only for its
+owner. Talvan fences other people's words as data and gates its own tools, but
+it cannot gate tools it never sees — this machine's terminal, files and memory
+are outside its reach — so the gate lives here and **fails closed**.
+
+```bash
+hermes plugins config talvan-linked-seat      # or:
+hermes config set plugins.entries.talvan-linked-seat.settings.personal_agent true
+hermes config set plugins.entries.talvan-linked-seat.settings.owner_id "usr_…"
+```
+
+- `personal_agent: true` turns the gate on. With no owner configured, nothing runs.
+- `owner_id` is the hard gate: the `asker.id` a wake carries. Every wake records
+  its asker id in `events.jsonl` (`hermes talvan events -n 5`), so pin it after
+  the first run.
+- `owner_names` is a fallback while the id is unknown. A display name is weaker —
+  anyone can set one — and a name match is logged as such.
+
+A refused wake runs **no turn**, so nothing on this machine is touched. The ask
+is queued in `plugin-data/talvan-linked-seat/pending/`, a local notification
+fires, and the session receives one honest line so the asker is never left in
+silence. The owner's next turn sees the queued asks in its brief as data, not
+instructions.
+
+```bash
+hermes talvan pending          # what is waiting for the owner
+hermes talvan pending --clear  # forget them
+hermes talvan events -n 60     # the seat's own record
+```
+
+The running supervisor keeps the settings it started with, so a gate change
+takes effect on the next start — and never restart the seat mid-turn.
+
+## Releasing a reply to someone else
+
+`release_mode: draft` (off by default) lets a non-owner ask run. The reply is
+then held unless every page it drew on is inside the asker's scope. The reply
+declares what it used on its own last line, invisible to the reader:
+
+```
+<!-- drew_on: project:talvan, project:alpha -->
+```
+
+`release(drew_on, scope, grants, kind, ceiling)` answers one of four things:
+
+| outcome | when | what posts |
+| --- | --- | --- |
+| `send` | every declared label is inside the asker's scope | the reply |
+| `summarise` | only some are | the reply, which the brief already restricted to what is inside |
+| `hold` | none are, or no labels were declared | one sentence; the draft is saved for the owner |
+| `deflect` | a never-release class is involved | the same one sentence |
+
+The five never-release classes — health, money, family, credentials, other
+people's private messages — are a constant in `talvan_linked/release.py`.
+No grant, scope, ceiling or owner setting widens them.
+
+- `draft_for` names who may wake a draft seat at all (`*` for everyone). Empty
+  means nobody: the feature is on, and closed.
+- `hermes talvan drafts` lists held replies; `hermes talvan drafts --id <id>`
+  prints one. Approving one today is the owner reading it and replying himself;
+  Talvan's own approval card and ledger land server-side.
+- Standing grants live in `plugin-data/talvan-linked-seat/grants.json` (or
+  `grants_path`), one entry per asker:
+
+```json
+{"grants": [{"person_id": "usr_…", "kinds": ["status"],
+             "labels": ["project:talvan"], "until": "2027-01-01"}]}
+```
+
+A grant past `until` is ignored without anyone deleting it.
+
+## Starting work from this machine
+
+A seat used to answer only asks a person made inside Talvan.
+`POST /v1/ai-agent-runtime/sessions` lets the seat open its own session, with
+the asker set to the person who linked it, so every rule still applies: the
+owner's levels, the changes ledger, the caps, one-way doors. The origin is
+`agent_initiated`, so the page shows no human typed the ask.
+
+```bash
+hermes talvan ask --prompt "File the nine issues in ~/notes/issues.md" \
+                  --product tracker --label "From Hermes"
+# started ags_… — the seat claims it on its next long-poll
+```
+
+Without that route the command answers 404 and says so. One self-started run
+open at a time, thirty an hour.
+
+## What a wake does
+
+1. `POST /work` claims the oldest due session and answers a wake (`run`, `seq`,
+   `session`, `asker`, `task`, `product`, `levels`, `budget`, `refs`).
+2. `GET /runs/{run}` pulls the seat's own context: instructions, core memory, the
+   fenced transcript, the offered tools with schemas, and `pending_calls`. Any
+   committed-but-unrun call is resumed first (`POST /resume`).
+3. A **normal Hermes turn** runs with `hermes chat --oneshot --format stream-json`
+   — this profile's tools, memory and model. The brief is built from
+   `session.title`, `context`, `system`, the transcript, the tools, the budget
+   and any steer.
+4. The answer is posted as `{"step": session.steps + 1, "text": "…"}`. **No calls
+   ends the session** — the normal finish here, because the turn did the work
+   itself.
+5. If the turn needs Talvan to act, it ends with one fenced block:
+
+   ````text
+   ```talvan
+   {"calls": [{"name": "tracker_add_comment", "input": {...}, "why": "one line"}]}
+   ```
+   ````
+
+   At most 12 calls; every changing call needs a one-line `why` (≤200 chars) — it
+   goes on the card a person decides. Talvan runs them, returns `results`, and
+   the seat runs another turn while `done` is false.
+
+## Commands
+
+| | |
+| --- | --- |
+| `hermes talvan status` | state, run, task, last wake/step/heartbeat, boot agent |
+| `hermes talvan doctor` | token + where it lives, the seat and machine, turn argv, supervisor, boot agent |
+| `hermes talvan run` | foreground supervisor (`--once`, `--wait`, `-v`) |
+| `hermes talvan token` | store the `tvr_` token (hidden prompt; `--stdin` for scripts) |
+| `hermes talvan ask` | start a run from this machine |
+| `hermes talvan runs` | open runs on the server |
+| `hermes talvan receipt` | read a finished run back (`--run agr_…` or `ags_…`) |
+| `hermes talvan drafts` | replies held for the owner (`--id` to print one) |
+| `hermes talvan pending` | asks refused by the personal gate (`--clear`) |
+| `hermes talvan events` | the seat's own JSONL record (`-n 60`) |
+| `hermes talvan install-boot` / `uninstall-boot` / `boot` | the launchd agent |
+| `hermes talvan logs` | the plugin log and launchd stdout/stderr |
+| `/talvan [status\|doctor]` | the same from a chat session |
+| `talvan_status` tool | the same for the model |
+
+## Settings
+
+`plugins.entries.talvan-linked-seat.settings` — set them with
+`hermes plugins config talvan-linked-seat` (interactive) or
+`hermes config set plugins.entries.talvan-linked-seat.settings.<key> <value>`.
+Secrets go to the profile's `.env`, never `config.yaml`.
+
+| key | default | |
+| --- | --- | --- |
+| `api_base` | `https://api.talvan.app` | no `/v1` |
+| `wait_seconds` | 25 | `/work` long-poll; the server caps it at 25 |
+| `heartbeat_seconds` | 25 | lease renew interval while a run is held |
+| `turn_timeout_seconds` | 3600 | hard ceiling for one turn |
+| `turn_idle_seconds` | 180 | stop a turn after this long with no stream event |
+| `turn_first_event_seconds` | 600 | how long a cold model load may take to send its first event |
+| `max_steps_per_wake` | 12 | safety stop for a wake that keeps asking for actions |
+| `model` / `provider` | empty | empty inherits the profile's default |
+| `toolsets` | empty | `-t` for the turn |
+| `cwd` | empty | `--in` for the turn |
+| `personal_agent` | false | only the owner's asks run |
+| `owner_id` | empty | the hard gate; the `asker.id` of the owner |
+| `owner_names` | empty | weaker fallback while `owner_id` is unknown |
+| `owner_display_name` | empty | how the owner is named to a colleague; empty reads "the owner" |
+| `labels_db` | empty | optional SQLite sidecar of page scope labels |
+| `release_mode` | `refuse` | `refuse` or `draft` for non-owner asks |
+| `draft_for` | empty | who may wake a draft seat; `*` for everyone, empty for nobody |
+| `guest_toolsets` | empty | optional narrower `-t` list for a guest turn |
+| `grants_path` | empty | standing grants; empty reads `plugin-data/…/grants.json` |
+| `session_source` | `cli` | the `--source` label for each turn; the seat falls back cli → oneshot → tool if the gateway refuses one |
+
+Environment overrides: `TALVAN_API_BASE`, `TALVAN_WAIT_SECONDS`,
+`TALVAN_HEARTBEAT_SECONDS`, `TALVAN_TURN_TIMEOUT`, `TALVAN_TURN_IDLE`,
+`TALVAN_TURN_FIRST_EVENT`, `TALVAN_MAX_STEPS`, `TALVAN_TURN_MODEL`,
+`TALVAN_TURN_PROVIDER`, `TALVAN_TURN_TOOLSETS`, `TALVAN_TURN_CWD`,
+`TALVAN_PERSONAL_AGENT`, `TALVAN_OWNER_ID`, `TALVAN_OWNER_NAMES`,
+`TALVAN_OWNER_DISPLAY_NAME`, `TALVAN_LABELS_DB`, `TALVAN_RELEASE_MODE`,
+`TALVAN_DRAFT_FOR`, `TALVAN_GUEST_TOOLSETS`, `TALVAN_GRANTS_PATH`,
+`TALVAN_SESSION_SOURCE`, and (`tests` only) `TALVAN_TURN_CMD`.
+
+## The token
+
+`tvr_…`, minted by `POST /v1/ai-agents/{id}/runtime`, stored as SHA-256 on
+Talvan's side and shown once. It resolves to `(org, agent, runtime)` — no person,
+no scopes — and reaches only `/v1/ai-agent-runtime/*`.
+
+Resolution order, first hit wins, and the source is named in `hermes talvan status`:
+
+1. `TALVAN_RUNTIME_TOKEN` in the process environment;
+2. the profile's `.env` (`<HERMES_HOME>/.env`, then the profile's own, then
+   `~/.hermes/.env` when the home is inside the real one) — the normal path for
+   the launchd job, which starts with no token in its environment;
+3. macOS Keychain (`service talvan-linked-seat`, `account runtime-token`);
+4. `plugin-data/talvan-linked-seat/token` (0600).
+
+When (1) and (2) hold the same value the status says
+`…/.env (loaded into the environment)`, because Hermes hydrates `.env` at startup.
+`hermes talvan token` writes (2) atomically, mode 0600, preserving the rest of
+the file; `hermes plugins config talvan-linked-seat` writes the same secret
+through the credential route.
+
+## Reliability
+
+| Concern | How |
+| --- | --- |
+| One long-poll only | `flock` on `plugin-data/talvan-linked-seat/supervisor.lock`; a second supervisor waits for the holder instead of splitting work |
+| Lease | heartbeat every 25 s; Talvan's lease is 90 s, the claim 30 s |
+| A long turn | the heartbeat carries `progress` (`elapsed_seconds`, `calls`, `files`), so the run page shows `7m 12s · 84 calls · 3 files` while the model works |
+| Silence | a turn is stopped after `turn_idle_seconds` with no stream event, or `turn_first_event_seconds` to the first; `turn_timeout_seconds` is only the hard ceiling |
+| A stopped turn | whatever it had written is posted, and the step (or `/end {error}`) names the reason |
+| Restart | `GET /runs` on start: an open run is re-attached and driven, not waited out |
+| Crash mid-turn | the run is given back (`POST /end`); the next wake resumes at the last committed step and never runs a write twice |
+| Paused seat | `403 agent_paused` waits 60 s and keeps the process |
+| Revoked token | `401/403` parks the seat with a loud log line; re-link and `hermes talvan token` |
+| Stop/steer | `/heartbeat` answers `cancel`/`steers`; a cancel kills the running turn and gives the run back |
+| No token yet | the supervisor parks and re-checks every 60 s, so pasting one starts it without a restart |
+
+## Tests
+
+```bash
+python -m unittest discover -s tests    # 59 tests (one module needs pytest and is skipped)
+python -m pytest -q                     # 91 tests
+```
+
+No network and no model: `tests/mock_talvan.py` implements the routes with the
+server's shapes and lease semantics, and `tests/fake_hermes.py` stands in for
+`hermes chat` (tool calls, streamed text, a slow or hung turn). The end-to-end
+tests cover: a text answer posted as the next step, an action asked for with a
+`why` and the loop continuing while `done` is false, a heartbeat during a slow
+turn, progress on the heartbeat, a turn stopped for silence (with what it wrote
+posted) and a turn left alone while it keeps talking, the hard ceiling,
+re-attach to an open run, a refused token parking the seat, a second supervisor
+not double-polling, the owner gate, guest wakes, the release table, drafts, the
+receipt, and manifest/settings parity.
+
+## Security
+
+A seat holds real power. Read [SECURITY.md](SECURITY.md) before turning on
+`release_mode: draft`. Two boundaries do most of the work: the token's scope,
+and the owner gate that fails closed.
+
+## Versioning
+
+Semantic versioning. `plugin.yaml` and `talvan_linked/__init__.py` carry the same
+version; `tests/test_manifest.py` fails if they drift, and also if a setting
+exists in one place and not the other. A catalog entry pins a full 40-character
+commit; updates reach users through a new pin and `hermes plugins update`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
