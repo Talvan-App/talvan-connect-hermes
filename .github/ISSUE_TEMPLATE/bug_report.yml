@@ -1,0 +1,44 @@
+name: Bug report
+description: Something the seat did, or did not do
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Redact tokens and anything private before pasting. `hermes talvan status`
+        shows only a token hint; `hermes talvan logs` may not be safe to paste whole.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, what the seat did, and whether a run was open.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `hermes talvan doctor`
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Plugin and Hermes versions
+      description: From `hermes plugins list` (talvan-linked-seat) and `hermes --version`.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and Python
+      placeholder: macOS 26.6, Python 3.14
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant lines from `hermes talvan logs` or `hermes talvan events`
+      render: text
+    validations:
+      required: false

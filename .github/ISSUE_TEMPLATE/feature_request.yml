@@ -1,0 +1,25 @@
+name: Feature request
+description: Something the seat should do
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do that the seat makes hard today?
+    validations:
+      required: true
+  - type: textarea
+    id: shape
+    attributes:
+      label: What it might look like
+      description: Setting, command or behaviour. Say if it changes what the seat may release; that is a security review, not a feature.
+    validations:
+      required: false
+  - type: input
+    id: hermes
+    attributes:
+      label: Hermes version
+      placeholder: 0.23.6
+    validations:
+      required: false

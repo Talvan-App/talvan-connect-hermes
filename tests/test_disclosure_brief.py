@@ -1,5 +1,4 @@
 """The brief a seat reads when someone other than the owner asks (ENG-51, seat half)."""
-import json
 import sqlite3
 
 from talvan_linked.prompt import build_prompt

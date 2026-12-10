@@ -7,3 +7,4 @@ plugin-data/
 .env
 .DS_Store
 *.sqlite
+uv.lock
