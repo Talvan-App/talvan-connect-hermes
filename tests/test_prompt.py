@@ -104,6 +104,15 @@ class BuildPrompt(unittest.TestCase):
     def test_it_says_a_turn_with_no_calls_ends_the_session(self):
         self.assertIn("no calls ends the session", build_prompt(self.ctx))
 
+    def test_an_issue_note_is_three_parts_and_a_refusal_asks_again(self):
+        # ENG-77: the note on an issue is one line, a short body and `details`; the server
+        # checks the summary, and the seat passes the identifiers to `details` on the retry.
+        brief = build_prompt(self.ctx)
+        self.assertIn("the note is three parts", brief)
+        self.assertIn("`details`", brief)
+        self.assertIn("ask once more", brief)
+        self.assertNotIn("Plain, short", brief)
+
 
 if __name__ == "__main__":
     unittest.main()
