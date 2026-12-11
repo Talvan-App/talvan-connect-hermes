@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.1 — 2026-12-11
+
+0.7.0 broke `hermes talvan`; this fixes it.
+
+- `hermes talvan ...` works again. 0.7.0 declared `--label` twice, and argparse
+  refuses that while Hermes wires the command, so every `hermes talvan`
+  subcommand fell through to the top-level help — the seat's own
+  `hermes talvan run` included. One `--label` now serves both the ask's page
+  label and the search's label filter.
+- `scripts/release_check.py` now builds the CLI parser, so a bad flag list fails
+  the release gate instead of a running seat. `hermes plugins validate` never
+  called it.
+- `tests/test_cli_parser.py` holds the same line in the suite.
+
+Nothing to change on a seat that is already running: it keeps the code it
+started with. Update to get `hermes talvan issue` and `issues` back.
+
 ## 0.7.0 — 2026-12-11
 
 A seat can read the record without a job (ENG-64).

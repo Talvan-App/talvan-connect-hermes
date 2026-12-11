@@ -44,6 +44,25 @@ def changelog_has(version: str) -> bool:
     return re.search(rf"^## {re.escape(version)}\b", text, re.MULTILINE) is not None
 
 
+def cli_wires() -> None:
+    """Build the parser Hermes builds when it wires `hermes talvan ...`.
+
+    `hermes plugins validate` skips the CLI setup_fn, so a bad flag list (0.7.0
+    declared `--label` twice) passed it and only broke at use. This is the check
+    that would have caught it.
+    """
+    print("release-check: the CLI parser")
+    import argparse  # noqa: PLC0415
+
+    sys.path.insert(0, str(ROOT))
+    from talvan_linked import cli  # noqa: PLC0415
+
+    try:
+        cli.setup(argparse.ArgumentParser(prog="talvan"))
+    except Exception as exc:  # noqa: BLE001 - any failure here breaks the whole command
+        fail(f"the CLI parser does not build: {exc}")
+
+
 def run(argv: list[str], what: str) -> None:
     print(f"release-check: {what}")
     if subprocess.run(argv, cwd=ROOT).returncode != 0:
@@ -70,6 +89,7 @@ def main() -> None:
                            capture_output=True, text=True).stdout.strip()
     if dirty:
         fail("the tree is dirty; commit or stash first:\n" + dirty)
+    cli_wires()
     run(suite_command(), "the suite")
     hermes = os.environ.get("HERMES_BIN") or "hermes"
     if subprocess.run(["sh", "-c", f"command -v {hermes}"], capture_output=True).returncode == 0:
