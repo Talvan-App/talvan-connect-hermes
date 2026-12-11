@@ -68,6 +68,18 @@ Restart=always
 Environment=HERMES_HOME=%h/.hermes
 ```
 
+## Updating
+
+```bash
+hermes plugins update talvan-linked-seat
+```
+
+Settings in `plugins.entries.talvan-linked-seat` and everything under
+`plugin-data/talvan-linked-seat/` survive an update. The running supervisor keeps
+the code it started with, so update when the seat is idle (`hermes talvan status`)
+and restart it with `launchctl kickstart -k gui/$(id -u)/ai.hermes.talvan-seat`
+or your own supervisor.
+
 ## Personal agents: only the owner's asks run
 
 A seat that holds the owner's files, memory and shell must act only for its
@@ -87,6 +99,9 @@ hermes config set plugins.entries.talvan-linked-seat.settings.owner_id "usr_…"
   the first run.
 - `owner_names` is a fallback while the id is unknown. A display name is weaker —
   anyone can set one — and a name match is logged as such.
+
+`hermes talvan doctor` warns when the gate is off, has no owner, or is matching
+names only; `hermes talvan doctor --json` carries the same warnings in a bug report.
 
 A refused wake runs **no turn**, so nothing on this machine is touched. The ask
 is queued in `plugin-data/talvan-linked-seat/pending/`, a local notification
@@ -189,7 +204,7 @@ open at a time, thirty an hour.
 | | |
 | --- | --- |
 | `hermes talvan status` | state, run, task, last wake/step/heartbeat, boot agent |
-| `hermes talvan doctor` | token + where it lives, the seat and machine, turn argv, supervisor, boot agent |
+| `hermes talvan doctor` | token + where it lives, the seat and machine, turn argv, supervisor, boot agent, gate warnings (`--json` for a bug report) |
 | `hermes talvan run` | foreground supervisor (`--once`, `--wait`, `-v`) |
 | `hermes talvan token` | store the `tvr_` token (hidden prompt; `--stdin` for scripts) |
 | `hermes talvan ask` | start a run from this machine |
@@ -281,12 +296,13 @@ through the credential route.
 | Revoked token | `401/403` parks the seat with a loud log line; re-link and `hermes talvan token` |
 | Stop/steer | `/heartbeat` answers `cancel`/`steers`; a cancel kills the running turn and gives the run back |
 | No token yet | the supervisor parks and re-checks every 60 s, so pasting one starts it without a restart |
+| Event log | `events.jsonl` rotates at 2 MB and keeps one backup, so a long-lived seat cannot fill a disk |
 
 ## Tests
 
 ```bash
-python -m unittest discover -s tests    # 67 tests (one module needs pytest and is skipped)
-python -m pytest -q                     # 99 tests
+python -m unittest discover -s tests    # 82 tests (one module needs pytest and is skipped)
+python -m pytest -q                     # 114 tests
 ```
 
 No network and no model: `tests/mock_talvan.py` implements the routes with the

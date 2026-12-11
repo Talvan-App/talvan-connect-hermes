@@ -61,6 +61,14 @@ CI run on that version, not a promise.
 
    A catalog update is a new pin PR; users get it through `hermes plugins update`.
 
+   One GitHub constraint worth knowing: that repository refuses a **sixth open PR
+   from one account**. Check before a bump and close a stale PR if the pin PR is
+   refused with `CreatePullRequest` / 404:
+
+   ```bash
+   gh api "search/issues?q=repo:NousResearch/hermes-agent+is:pr+is:open+author:<you>" --jq .total_count
+   ```
+
 ## If a release is bad
 
 - Publish a patch that fixes it; do not rewrite a tag people may have installed.
