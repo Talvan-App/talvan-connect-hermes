@@ -69,7 +69,7 @@ class Setup(unittest.TestCase):
         config = Path(self.home, "config.yaml")
         if self.written:
             self.assertEqual(self.written, {"personal_agent": "true", "release_mode": "draft",
-                                            "owner_id": "usr_owner"})
+                                            "owner_id": "usr_owner", "api_base": self.base})
         else:
             text = config.read_text()
             self.assertIn("owner_id: usr_owner", text)
