@@ -26,6 +26,7 @@ def setup(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--show", action="store_true", help="token: report where the token is stored")
     parser.add_argument("--lines", "-n", type=int, default=40, help="logs/events: how many lines")
     parser.add_argument("--turn-check", action="store_true", help="doctor: run a tiny Hermes turn to prove the model path")
+    parser.add_argument("--json", action="store_true", help="doctor: print the report as JSON, for a bug report")
     parser.add_argument("--clear", action="store_true", help="pending: forget every queued ask")
     parser.add_argument("--prompt", "-p", default="", help="ask: what the seat should do")
     parser.add_argument("--product", default="", help="ask: tracker, chat, crm or support")
@@ -40,7 +41,8 @@ def handle(args: argparse.Namespace) -> int:
         if command == "status":
             return _status()
         if command == "doctor":
-            return _doctor(turn_check=bool(getattr(args, "turn_check", False)))
+            return _doctor(turn_check=bool(getattr(args, "turn_check", False)),
+                           as_json=bool(getattr(args, "json", False)))
         if command == "run":
             settings = load_settings()
             if getattr(args, "wait", None):
@@ -309,66 +311,152 @@ def _events(lines: int = 40) -> int:
 
 # --------------------------------------------------------------------- doctor
 
-def _doctor(turn_check: bool = False) -> int:
-    settings = load_settings()
-    problems = 0
-    print(f"API base        {settings.api_base}   (settings: {settings.source})")
+def gate_warnings(settings) -> list[str]:
+    """Configuration that is legal but will surprise the person running it."""
+    warnings: list[str] = []
+    if not settings.personal_agent:
+        warnings.append(
+            "personal_agent is off: any asker's wake runs a turn with this profile's tools, "
+            "files and memory. Set it (with owner_id) unless this seat is meant for a whole team.")
+    elif not settings.owner_id and not settings.owner_names:
+        warnings.append(
+            "personal_agent is on but no owner is configured: the gate fails closed, so every "
+            "non-owner wake is refused and nothing runs. Set owner_id.")
+    elif not settings.owner_id:
+        warnings.append(
+            "owner_id is empty: the gate is matching display names, which anyone can set. Pin "
+            "owner_id from `hermes talvan events -n 5`.")
+    if settings.release_mode == "draft" and not settings.draft_for:
+        warnings.append(
+            "release_mode is draft but draft_for is empty: draft mode is on and closed, so no "
+            "non-owner ask can wake the seat.")
+    if not settings.personal_agent and settings.release_mode == "draft":
+        warnings.append(
+            "release_mode is draft but personal_agent is off: the owner gate is not running, so "
+            "draft mode never applies.")
+    return warnings
 
+
+def diagnose(turn_check: bool = False) -> dict:
+    """Everything `hermes talvan doctor` knows, as data a bug report can carry."""
+    settings = load_settings()
+    report: dict = {
+        "version": supervisor.VERSION,
+        "api_base": settings.api_base,
+        "settings_source": settings.source,
+        "token": {"present": False, "source": None, "hint": None},
+        "seat": None,
+        "machine": None,
+        "turn": {"argv": supervisor_argv(settings)[1:], "checked": False},
+        "supervisor": {},
+        "boot": {},
+        "warnings": gate_warnings(settings),
+        "problems": 0,
+    }
+
+    token = ""
     try:
         token, source = secrets.read_token(supervisor.data_dir())
-        print(f"Token           {secrets.redact(token)} from {source}")
+        report["token"] = {"present": True, "source": source, "hint": secrets.redact(token)}
     except secrets.TokenError as exc:
-        print(f"Token           MISSING — {exc}")
-        problems += 1
-        token = ""
+        report["token"] = {"present": False, "error": str(exc)}
+        report["problems"] += 1
 
     if token:
         try:
             me = Client(settings.api_base, token).me()
             agent = me.get("agent") or {}
             runtime = me.get("runtime") or {}
-            print(f"Seat            {agent.get('name')} (@{agent.get('handle')}), state {agent.get('state')}, "
-                  f"runtime {agent.get('runtime')}")
-            print(f"Machine         {runtime.get('name')} (linked {runtime.get('linked_at')}, "
-                  f"last seen {runtime.get('last_seen_at')})")
+            report["seat"] = {k: agent.get(k) for k in ("name", "handle", "state", "runtime")}
+            report["machine"] = {k: runtime.get(k) for k in ("name", "linked_at", "last_seen_at")}
             if agent.get("runtime") != "linked":
-                print("                WARNING: this seat is not linked; Talvan will not deliver work to it")
-                problems += 1
+                report["problems"] += 1
+                report["seat"]["warning"] = (
+                    "this seat is not linked; Talvan will not deliver work to it")
             if agent.get("state") != "active":
-                print("                WARNING: the agent is paused or off")
-                problems += 1
+                report["problems"] += 1
+                report["seat"]["warning"] = "the agent is paused or off"
         except Refused as exc:
-            print(f"Seat            REFUSED ({exc.status}): {exc.message}")
-            problems += 1
+            report["seat"] = {"error": f"REFUSED ({exc.status}): {exc.message}"}
+            report["problems"] += 1
         except TalvanError as exc:
-            print(f"Seat            unreachable: {exc.message}")
-            problems += 1
+            report["seat"] = {"error": f"unreachable: {exc.message}"}
+            report["problems"] += 1
 
-    argv = supervisor_argv(settings)
-    print(f"Turn            {' '.join(argv[1:])}")
     if turn_check:
         from .hermes_turn import TurnError, run_turn
+        report["turn"]["checked"] = True
         try:
             out = run_turn("Reply with the single word: pong", settings, timeout=180)
-            print(f"                model answered: {out.text[:60]!r} ({out.duration_ms} ms)")
+            report["turn"].update(ok=True, text=out.text[:60], duration_ms=out.duration_ms)
         except TurnError as exc:
-            print(f"                MODEL FAILED: {exc}")
-            if exc.stderr:
-                print("\n".join("                " + line for line in exc.stderr.splitlines()[-8:]))
-            problems += 1
+            report["turn"].update(ok=False, error=str(exc),
+                                  stderr="\n".join((exc.stderr or "").splitlines()[-8:]))
+            report["problems"] += 1
 
     status = supervisor.read_status()
     alive = supervisor.pid_alive(status.get("pid"))
-    print(f"Supervisor      {'running, pid ' + str(status.get('pid')) if alive else 'not running'}"
-          f" (state {status.get('state', 'never started')})")
+    report["supervisor"] = {"running": bool(alive), "pid": status.get("pid"),
+                            "state": status.get("state", "never started"),
+                            "concurrency": status.get("concurrency"),
+                            "active": status.get("active") or []}
     b = boot.status()
+    report["boot"] = {"state": b["state"], "loaded": b["loaded"], "pid": b["pid"],
+                      "installed": b["installed"]}
+    if not b["loaded"]:
+        report["problems"] += 1
+    return report
+
+
+def _doctor(turn_check: bool = False, as_json: bool = False) -> int:
+    report = diagnose(turn_check)
+    if as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0 if report["problems"] == 0 else 1
+
+    print(f"Version         {report['version']}")
+    print(f"API base        {report['api_base']}   (settings: {report['settings_source']})")
+
+    token = report["token"]
+    if token.get("present"):
+        print(f"Token           {token['hint']} from {token['source']}")
+    else:
+        print(f"Token           MISSING — {token.get('error')}")
+
+    seat = report.get("seat") or {}
+    if seat.get("name"):
+        print(f"Seat            {seat.get('name')} (@{seat.get('handle')}), state "
+              f"{seat.get('state')}, runtime {seat.get('runtime')}")
+        machine = report.get("machine") or {}
+        print(f"Machine         {machine.get('name')} (linked {machine.get('linked_at')}, "
+              f"last seen {machine.get('last_seen_at')})")
+    elif seat.get("error"):
+        print(f"Seat            {seat['error']}")
+    if seat.get("warning"):
+        print(f"                WARNING: {seat['warning']}")
+
+    print(f"Turn            {' '.join(report['turn']['argv'])}")
+    if report["turn"].get("checked"):
+        if report["turn"].get("ok"):
+            print(f"                model answered: {report['turn']['text']!r} "
+                  f"({report['turn'].get('duration_ms')} ms)")
+        else:
+            print(f"                MODEL FAILED: {report['turn'].get('error')}")
+            if report["turn"].get("stderr"):
+                print("\n".join("                " + line
+                                for line in report["turn"]["stderr"].splitlines()))
+
+    sup = report["supervisor"]
+    print(f"Supervisor      {'running, pid ' + str(sup.get('pid')) if sup.get('running') else 'not running'}"
+          f" (state {sup.get('state')})")
+    b = report["boot"]
     print(f"Boot agent      {b['state']}, loaded={b['loaded']}, pid={b['pid']}"
           + ("" if b["installed"] else "  (plist not installed)"))
-    if not b["loaded"]:
-        problems += 1
+    for warning in report["warnings"]:
+        print(f"Warning         {warning}")
     print()
-    print("OK" if problems == 0 else f"{problems} problem(s) above")
-    return 0 if problems == 0 else 1
+    print("OK" if report["problems"] == 0 else f"{report['problems']} problem(s) above")
+    return 0 if report["problems"] == 0 else 1
 
 
 def supervisor_argv(settings):

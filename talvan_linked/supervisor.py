@@ -115,21 +115,41 @@ def events_path() -> Path:
     return data_dir() / "events.jsonl"
 
 
+# One backup is enough for support: `events -n` reads the live file, and an operator
+# who needs yesterday still has events.jsonl.1. The cap keeps a seat that runs for
+# months from filling a disk with its own bookkeeping.
+_EVENTS_MAX_BYTES = 2_000_000
+_EVENTS_LOCK = threading.Lock()
+
+
+def events_max_bytes() -> int:
+    try:
+        return max(1024, int(os.environ.get("TALVAN_EVENTS_MAX") or _EVENTS_MAX_BYTES))
+    except ValueError:
+        return _EVENTS_MAX_BYTES
+
+
 def record(kind: str, **fields: Any) -> None:
-    """Append one event to ``events.jsonl``.
+    """Append one event to ``events.jsonl``, rotating it once past the cap.
 
     The log rotates and most of its lines carry no run id, and Talvan's answer to a step (results,
     approvals, changes, budget) is received here and then dropped. This file is the durable per-run
     record that answers "what happened, and what did Talvan do with it" without calling Talvan.
     """
     row = {"at": now_iso(), "kind": kind, **fields}
-    try:
-        path = events_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
-    except (OSError, TypeError, ValueError):
-        pass  # a record is never worth failing a run for
+    with _EVENTS_LOCK:
+        try:
+            path = events_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if path.stat().st_size >= events_max_bytes():
+                    os.replace(path, path.with_name(path.name + ".1"))
+            except OSError:
+                pass
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+        except (OSError, TypeError, ValueError):
+            pass  # a record is never worth failing a run for
 
 
 def read_events(limit: int = 200) -> list[dict]:

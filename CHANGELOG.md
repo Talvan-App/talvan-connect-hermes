@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.0 — 2026-12-11
+
+A seat that is easier to support and harder to misconfigure.
+
+- The seat's issue note is written in three parts, and a note Talvan refuses
+  comes back with its counts and asks the turn to try again (ENG-77).
+- `hermes talvan doctor --json` prints one JSON object: version, token source and
+  hint (never the token), seat and machine, turn argv, supervisor and active runs,
+  boot agent, warnings and a problem count. That object is what a bug report
+  should carry.
+- Doctor now warns about gate configurations that are legal but surprising: a seat
+  with `personal_agent` off (any asker's wake runs with your tools), a gate with no
+  owner (nothing runs), a name-only gate, `release_mode: draft` with an empty
+  `draft_for` (on and closed), and draft mode without the owner gate.
+- `events.jsonl` rotates at 2 MB and keeps one backup (`events.jsonl.1`), so a seat
+  that runs for months cannot fill a disk with its own bookkeeping. The cap is
+  `TALVAN_EVENTS_MAX` for tests and unusual deployments.
+- 114 tests (82 under unittest).
+
 ## 0.3.1 — 2026-12-11
 
 A bad gateway no longer leaves a healthy seat showing `error`.
