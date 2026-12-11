@@ -34,7 +34,8 @@ def setup(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--clear", action="store_true", help="pending: forget every queued ask")
     parser.add_argument("--prompt", "-p", default="", help="ask: what the seat should do")
     parser.add_argument("--product", default="", help="ask: tracker, chat, crm or support")
-    parser.add_argument("--label", default="", help="ask: how the ask reads on the session page")
+    parser.add_argument("--label", default="",
+                        help="ask: how the ask reads on the session page · issues: a label's name or id")
     parser.add_argument("--id", default="", help="drafts: print one draft by the id `drafts` shows")
     parser.add_argument("--run", default="", help="receipt: the run (agr_…) or session (ags_…) to read")
     parser.add_argument("--issue", default="", help="issue: an identifier (ENG-64), an id or a link")
@@ -46,7 +47,6 @@ def setup(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--assignee", default="", help="issues: me, none, @name, an email or an id")
     parser.add_argument("--delegate", default="", help="issues: the agent an issue is handed to")
     parser.add_argument("--updated-since", dest="updated_since", default="", help="issues: 7d, 24h, a date or a time")
-    parser.add_argument("--label", default="", help="issues: a label's name or id")
     parser.add_argument("--comments", type=int, default=0, help="issue: how many comments to read")
     parser.add_argument("--space", default="", help="issue/issues: which Tracker, by name or id")
     parser.add_argument("--limit", type=int, default=0, help="issues: how many to show (up to 50)")
