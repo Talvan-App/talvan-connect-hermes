@@ -131,7 +131,7 @@ class HeartbeatWhileThinking(SeatCase):
             {"name": "read_file", "input": {"path": "crates/a.rs"}},
             {"name": "write_file", "input": {"path": "crates/b.rs"}},
         ])
-        os.environ["TALVAN_FAKE_SLEEP"] = "2.2"
+        os.environ["TALVAN_FAKE_SLEEP"] = "4"
         self.mock.queue_session("Long implementation turn")
         self.answers("Done, both files.")
         self.seat(heartbeat_seconds=1).run_forever(once=True)
