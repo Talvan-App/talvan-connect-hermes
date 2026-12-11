@@ -40,7 +40,8 @@ is what a person sees on the approval card.
 | `release.py` | the disclosure decision (`send`/`summarise`/`hold`/`deflect`) | a pure function, deliberately small, shared by the seat and the brief |
 | `secrets.py` | token resolution and redaction | one order, one place to audit |
 | `boot.py` | launchd job | macOS-only packaging, must not leak into the loop |
-| `cli.py` / `tool.py` | `hermes talvan …`, `/talvan`, `talvan_status` | operator surface; read-only except `run`, `token`, `ask`, `install-boot` |
+| `guide.py` | the status panel and the words setup uses | the human screen is pinned by tests, separate from argv parsing |
+| `cli.py` / `tool.py` | `hermes talvan …`, `/talvan`, `talvan_status` | operator surface; read-only except `setup`, `start`, `stop`, `restart`, `run`, `token`, `ask` |
 
 ## State on disk
 

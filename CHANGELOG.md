@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.0 — 2026-12-11
+
+Making it usable without reading the README first.
+
+- `hermes talvan` with no command now answers three questions: is it running,
+  who can ask it things, and what needs you. `--json` for a script, `-v` for the
+  old detail.
+- `hermes talvan setup` is the guided first run: the token (hidden), the owner
+  id read from the token, how other people are handled, then start at login.
+  Safe to run again; `--token-stdin --yes` is the non-interactive path.
+- `hermes talvan start`, `stop` and `restart` say what they do. `restart` refuses
+  while a run is working; `--force` stops it.
+- Doctor warnings end in a `Fix:` line, and `doctor` names the command when the
+  token is missing or the seat is stopped.
+- `pending` and `drafts` now explain what they hold and what to do next.
+- The README starts with three commands and a table of everyday commands.
+
+133 tests.
+
+
 ## 0.5.0 — 2026-12-11
 
 Owner approval is the ask gate.

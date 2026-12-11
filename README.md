@@ -20,24 +20,48 @@ GET  /v1/ai-agent-runtime/runs                     → open runs, to re-attach a
 ```
 
 - Plugin id: `talvan-linked-seat` (shown as **Talvan Connect**)
-- Version: 0.2.0 · MIT · Python standard library only
+- Version: 0.6.0 · MIT · Python standard library only
 - Requires Hermes ≥ 0.23 (developed against 0.23.6) and `plugins.isolation: in_process` (the `hermes talvan`
   command does not exist under plugin-host isolation)
 - macOS for the boot agent (launchd); on Linux run the loop under systemd
 
-## Install
+## Start here
 
 ```bash
 hermes plugins install Talvan-App/talvan-connect-hermes
 hermes plugins enable talvan-linked-seat
+hermes talvan setup
 ```
 
-Installing is not enabling: a plugin outside `plugins.enabled` is never loaded.
-Then give it a token:
+`setup` asks three things: the runtime token, who owns the seat (it reads the
+id from the token), and how other people's messages are handled. It saves the
+settings, starts the seat, and prints what to try. Run it again any time to
+change an answer.
+
+Then open Talvan and message the agent. Nothing needs a config file.
+
+### Everyday commands
+
+| command | what it tells you |
+| --- | --- |
+| `hermes talvan` | is it running, who can ask it things, and what needs you |
+| `hermes talvan setup` | first run, or change the token, owner or handling of other people |
+| `hermes talvan drafts` | replies the seat held for you |
+| `hermes talvan pending` | asks from other people that did not run |
+| `hermes talvan ask -p "…"` | start work from this machine |
+| `hermes talvan start` / `stop` / `restart` | the background service |
+| `hermes talvan doctor` | a full check, with a fix line for each problem |
+
+`hermes talvan` with no command is the one to remember: it answers "is it
+working, can people reach me, and what needs me?" without any flags.
+
+### The token, by hand
+
+`setup` stores `TALVAN_RUNTIME_TOKEN` in the profile's `.env` (mode 0600) after
+Talvan accepts it. To do the same without the wizard:
 
 ```bash
-hermes talvan token            # hidden prompt; writes TALVAN_RUNTIME_TOKEN, mode 0600
-hermes talvan doctor           # token + where it lives, the seat, the turn argv
+hermes talvan token                 # hidden prompt; writes TALVAN_RUNTIME_TOKEN
 hermes talvan doctor --turn-check   # also runs one tiny Hermes turn
 ```
 
@@ -46,13 +70,12 @@ Mint the token in Talvan with **Agent → Where it runs → Connect this Mac**
 `POST /v1/ai-agents/{id}/runtime {"name": "My MacBook"}` as a person who is an
 admin of every product the seat works in. It is shown once.
 
-Run it on boot (macOS):
+### Keep it running (macOS)
 
-```bash
-hermes talvan install-boot     # writes the LaunchAgent, bootstraps it, and verifies it runs
-```
+`setup` offers to start it at login; `hermes talvan start` does the same later.
+Under the hood it writes a LaunchAgent, bootstraps it, and verifies it runs.
 
-`install-boot` does not trust `launchctl bootstrap`'s exit code: after loading it
+`start` does not trust `launchctl bootstrap`'s exit code: after loading it
 polls `launchctl print` until the job has a pid, then waits until the seat's own
 status file is written by **that** pid. If either check fails it exits non-zero
 with launchd's words and the log tail. The plist carries no token — only
@@ -72,13 +95,12 @@ Environment=HERMES_HOME=%h/.hermes
 
 ```bash
 hermes plugins update talvan-linked-seat
+hermes talvan restart            # refuses while a run is working; --force to stop it
 ```
 
 Settings in `plugins.entries.talvan-linked-seat` and everything under
 `plugin-data/talvan-linked-seat/` survive an update. The running supervisor keeps
-the code it started with, so update when the seat is idle (`hermes talvan status`)
-and restart it with `launchctl kickstart -k gui/$(id -u)/ai.hermes.talvan-seat`
-or your own supervisor.
+the code it started with, so update when the seat is idle (`hermes talvan`).
 
 ## Personal agents: only the owner's asks run
 

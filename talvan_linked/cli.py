@@ -5,41 +5,64 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import subprocess
 import sys
 import time
 
-from . import boot, secrets, supervisor
+from . import boot, guide, secrets, supervisor
 from .config import load_settings
 from .protocol import Client, Refused, TalvanError
 
-COMMANDS = ("status", "doctor", "run", "token", "install-boot", "uninstall-boot", "boot", "logs",
-            "runs", "receipt", "pending", "events", "ask", "drafts")
+COMMANDS = ("setup", "status", "doctor", "start", "stop", "restart", "run", "token",
+            "install-boot", "uninstall-boot", "boot", "logs", "runs", "receipt",
+            "pending", "events", "ask", "drafts")
 
 
 def setup(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("command", nargs="?", default="status", choices=COMMANDS,
-                        help="status (default) · doctor · run · token · install-boot · uninstall-boot · boot · logs · runs · receipt · pending · events · ask · drafts")
+                        help="setup · status (default) · doctor · start · stop · restart · run · token · "
+                             "install-boot · uninstall-boot · boot · logs · runs · receipt · pending · "
+                             "events · ask · drafts")
     parser.add_argument("--once", action="store_true", help="run: claim at most one wake, then exit")
     parser.add_argument("--wait", type=int, default=None, help="run: long-poll seconds (default 25)")
-    parser.add_argument("--verbose", "-v", action="store_true", help="run: debug logging")
+    parser.add_argument("--verbose", "-v", action="store_true", help="status/run: more detail")
     parser.add_argument("--stdin", action="store_true", help="token: read the token from stdin")
     parser.add_argument("--show", action="store_true", help="token: report where the token is stored")
     parser.add_argument("--lines", "-n", type=int, default=40, help="logs/events: how many lines")
     parser.add_argument("--turn-check", action="store_true", help="doctor: run a tiny Hermes turn to prove the model path")
-    parser.add_argument("--json", action="store_true", help="doctor: print the report as JSON, for a bug report")
+    parser.add_argument("--json", action="store_true", help="status/doctor: print data, for a script or a bug report")
     parser.add_argument("--clear", action="store_true", help="pending: forget every queued ask")
     parser.add_argument("--prompt", "-p", default="", help="ask: what the seat should do")
     parser.add_argument("--product", default="", help="ask: tracker, chat, crm or support")
     parser.add_argument("--label", default="", help="ask: how the ask reads on the session page")
     parser.add_argument("--id", default="", help="drafts: print one draft by the id `drafts` shows")
-    parser.add_argument("--run", default="", help="receipt: the run (agr_…) or session (ags_…) to read back")
+    parser.add_argument("--run", default="", help="receipt: the run (agr_…) or session (ags_…) to read")
+    parser.add_argument("--token-stdin", action="store_true",
+                        help="setup: read the tvr_ token from stdin instead of asking")
+    parser.add_argument("--owner-id", default="", help="setup: the Talvan user id that owns this seat")
+    parser.add_argument("--mode", choices=("draft", "refuse"), default="",
+                        help="setup: how other people's messages are handled")
+    parser.add_argument("--api-base", default="", help="setup: a Talvan API other than https://api.talvan.app")
+    parser.add_argument("--no-boot", action="store_true", help="setup: do not start it at login")
+    parser.add_argument("--yes", "-y", action="store_true",
+                        help="setup: take the defaults instead of asking (needs --token-stdin or a stored token)")
+    parser.add_argument("--force", action="store_true", help="restart: stop a run that is still working")
 
 
 def handle(args: argparse.Namespace) -> int:
     command = getattr(args, "command", "status") or "status"
     try:
+        if command == "setup":
+            return _setup(args)
         if command == "status":
-            return _status()
+            return _status(as_json=bool(getattr(args, "json", False)),
+                           verbose=bool(getattr(args, "verbose", False)))
+        if command == "start":
+            return _start()
+        if command == "stop":
+            return _stop()
+        if command == "restart":
+            return _restart(force=bool(getattr(args, "force", False)))
         if command == "doctor":
             return _doctor(turn_check=bool(getattr(args, "turn_check", False)),
                            as_json=bool(getattr(args, "json", False)))
@@ -120,45 +143,240 @@ def handle(args: argparse.Namespace) -> int:
 
 # --------------------------------------------------------------------- status
 
-def _status() -> int:
+def _status(as_json: bool = False, verbose: bool = False) -> int:
     data = supervisor.read_status()
-    if not data:
-        print("The Talvan seat has never run on this machine.\n"
-              "  hermes talvan token        store the tvr_ token\n"
-              "  hermes talvan install-boot start it on boot")
-        return 0
-    alive = supervisor.pid_alive(data.get("pid"))
-    state = data.get("state") or "?"
-    print(f"Talvan seat: {state}" + ("" if alive else " (process not running)"))
-    for key in ("pid", "agent", "task", "run", "session", "last_wake_at", "last_step_at",
-                "last_heartbeat_at", "concurrency", "turns", "steps", "heartbeats",
-                "token_source", "api_base"):
-        value = data.get(key)
-        if value not in (None, "", 0):
-            print(f"  {key:18} {value}")
-    active = data.get("active") or []
-    if len(active) > 1:
-        print(f"  active runs        {len(active)}")
-        for row in active:
-            task = str(row.get("task") or "")[:64]
-            print(f"    {(row.get('run') or '?'):18} {task}")
-    if data.get("last_error"):
-        print(f"  last_error         {data['last_error']}")
     settings = load_settings()
-    if settings.personal_agent:
-        owner = settings.owner_id or f"names: {settings.owner_names or '(none — nothing can be verified)'}"
-        print(f"  personal agent     on; owner {owner}")
-        door = settings.draft_for or "nobody (add an id or name to draft_for)"
-        print(f"  asked by others    {settings.release_mode}; may run: {door}")
-        if settings.release_mode == "draft" and settings.draft_for:
-            held = len(list((supervisor.data_dir() / "drafts").glob("*.md")))
-            print(f"  held replies       {held} — `hermes talvan drafts`")
-    waiting = supervisor.list_pending()
-    if waiting:
-        print(f"  asks waiting       {len(waiting)} — `hermes talvan pending`")
-    b = boot.status()
-    print(f"  boot agent         {b['state']}, loaded={b['loaded']}, pid={b['pid']}"
-          + ("" if b["installed"] else "  (plist not installed)"))
+    pending = len(supervisor.list_pending())
+    drafts = len(list((supervisor.data_dir() / "drafts").glob("*.md")))
+    alive = bool(data) and supervisor.pid_alive(data.get("pid"))
+    if as_json:
+        print(json.dumps({
+            "version": supervisor.VERSION,
+            "running": alive,
+            "status": data or {},
+            "settings": {"personal_agent": settings.personal_agent,
+                         "owner_id": settings.owner_id, "owner_names": settings.owner_names,
+                         "release_mode": settings.release_mode, "api_base": settings.api_base},
+            "pending": pending, "drafts": drafts,
+        }, indent=2, ensure_ascii=False))
+        return 0
+    if not data:
+        try:
+            secrets.read_token(supervisor.data_dir())
+            print(f"Talvan Connect {supervisor.VERSION}\n\n"
+                  "Ready — the token is stored, but the seat has not run yet.\n\n"
+                  "Start it: hermes talvan start")
+        except secrets.TokenError:
+            print("\n".join(guide.status_lines(version=supervisor.VERSION, status={},
+                                               alive=False, settings=settings)))
+        return 0
+    print("\n".join(guide.status_lines(
+        version=supervisor.VERSION, status=data, alive=alive, settings=settings,
+        pending=pending, drafts=drafts, verbose=verbose)))
+    return 0
+
+
+def _ask_line(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    try:
+        answer = input(f"{prompt}{suffix}: ").strip()
+    except EOFError:
+        answer = ""
+    return answer or default
+
+
+def _set_setting(key: str, value: str) -> None:
+    """Save one plugin setting through the Hermes CLI, so config.yaml stays the one source."""
+    import shutil
+
+    exe = shutil.which("hermes") or "hermes"
+    path = f"plugins.entries.talvan-linked-seat.settings.{key}"
+    try:
+        done = subprocess.run([exe, "config", "set", path, str(value)],
+                              capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        raise RuntimeError("the `hermes` command is not on PATH; set the value by hand:\n"
+                           f"  hermes config set {path} {value}") from exc
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip().splitlines()[-1:] or ["unknown error"]
+        raise RuntimeError(f"could not save {key}: {detail[0]}\n"
+                           f"  set it by hand: hermes config set {path} {value}")
+
+
+def _setup(args) -> int:
+    """A guided first run: token, owner, how other people are handled, and start it."""
+    interactive = sys.stdin.isatty() and not bool(getattr(args, "yes", False))
+    print(f"Talvan Connect {supervisor.VERSION} — setup\n")
+    if not interactive and not getattr(args, "token_stdin", False):
+        try:
+            secrets.read_token(supervisor.data_dir())
+        except secrets.TokenError:
+            print("A token is needed first. For a script or an agent:\n"
+                  "  echo tvr_… | hermes talvan setup --token-stdin --yes\n"
+                  "Or run `hermes talvan setup` in a terminal to be asked.", file=sys.stderr)
+            return 2
+
+    try:
+        token, _source = secrets.read_token(supervisor.data_dir())
+    except secrets.TokenError:
+        token = ""
+    new_token = False
+    if getattr(args, "token_stdin", False):
+        token = sys.stdin.readline().strip()
+        new_token = bool(token)
+        if not token:
+            print("No token came on stdin.", file=sys.stderr)
+            return 2
+    elif not token:
+        if not interactive:
+            print("No token is stored and none came on stdin. Use --token-stdin.", file=sys.stderr)
+            return 2
+        print("1. The runtime token\n"
+              "   In Talvan: Settings → Agents → this agent → Runtime token. It starts with tvr_.")
+        token = getpass.getpass("   Paste it (input hidden): ").strip()
+        new_token = bool(token)
+        if not token:
+            print("No token entered.", file=sys.stderr)
+            return 2
+
+    settings = load_settings()
+    api_base = (getattr(args, "api_base", "") or "").strip() or settings.api_base
+    client = Client(api_base, token)
+    try:
+        me = client.me()
+    except Refused as exc:
+        print(f"That token was refused ({exc.status}): {exc.message}", file=sys.stderr)
+        print("Copy the current runtime token again from Talvan, or check --api-base.", file=sys.stderr)
+        return 3
+    except TalvanError as exc:
+        print(f"Could not reach Talvan at {api_base}: {exc.message}", file=sys.stderr)
+        return 2
+    agent = me.get("agent") or {}
+    if new_token:
+        secrets.write_env_token(token)
+    print(f"   ✓ {agent.get('name') or 'the agent'} (@{agent.get('handle') or '?'}) — the token works.\n")
+
+    owner_id = ((getattr(args, "owner_id", "") or "").strip()
+                or str(agent.get("owner_id") or "").strip()
+                or str(settings.owner_id or "").strip())
+    if not owner_id and interactive:
+        print("2. Who owns this seat?")
+        if agent.get("owner_id"):
+            print(f"   Talvan says {agent.get('owner_id')}.")
+        else:
+            print("   This agent belongs to the organisation, not to one person.")
+        owner_id = _ask_line("   Your Talvan user id (usr_…), or Enter for an open team seat")
+    personal = bool(owner_id)
+    print(f"   {'Only you can ask it things.' if personal else 'Anyone in Talvan can ask it things.'}\n")
+
+    mode = (getattr(args, "mode", "") or "").strip()
+    if not mode:
+        current = "1" if settings.release_mode == "draft" else "2"
+        if interactive:
+            print("3. When someone else messages it")
+            print("   1) Ask me first — their message waits for your approval in Talvan,")
+            print("      and the reply is held for you unless it stays inside their access.")
+            print("   2) Refuse — only you can use it.")
+            choice = _ask_line("   Choose 1 or 2", current)
+            mode = "draft" if choice.strip().startswith("1") else "refuse"
+        else:
+            mode = settings.release_mode or ("draft" if personal else "refuse")
+    if not personal and mode == "draft":
+        print("   Draft mode needs an owner to approve asks, so it stays refuse for now.")
+        mode = "refuse"
+    print(f"   Other people: {'approve each ask first; replies held for you' if mode == 'draft' else 'refused'}\n")
+
+    wanted = {
+        "personal_agent": "true" if personal else "false",
+        "release_mode": mode,
+        "owner_id": owner_id,
+    }
+    if (getattr(args, "api_base", "") or "").strip():
+        wanted["api_base"] = api_base
+    for key, value in wanted.items():
+        _set_setting(key, value)
+    settings = load_settings()
+
+    running = supervisor.pid_alive((supervisor.read_status() or {}).get("pid"))
+    started = running
+    if sys.platform == "darwin":
+        if not running and not bool(getattr(args, "no_boot", False)):
+            if not interactive or _ask_line("Start it now and at login? (Y/n)", "Y").lower().startswith("y"):
+                out = boot.install(quiet=False)
+                started = True
+                print(f"   Started (pid {out.get('pid')}); it will start again at login.")
+        elif running:
+            if not boot.status().get("installed"):
+                print("   The running seat keeps its old settings until you stop and start it again.")
+            elif (supervisor.read_status() or {}).get("state") == "working":
+                print("   It is working now; the new settings apply at its next start.")
+            else:
+                _restart(force=False)
+                started = True
+        else:
+            print("   Start it later with: hermes talvan start")
+    else:
+        print("   This build runs in the foreground here: hermes talvan run")
+
+    print("\nDone.")
+    print(f"  Owner          {owner_id or 'none (open team seat)'}")
+    print(f"  Other people   {guide.other_people(settings)}")
+    print(f"  Running        {'yes' if started else 'not yet — hermes talvan start'}")
+    print('  Try            message it in Talvan, or hermes talvan ask -p "summarise my open issues"')
+    return 0
+
+
+def _start() -> int:
+    if sys.platform != "darwin":
+        print("No background service on this system.\n"
+              "  Start it in a terminal with: hermes talvan run")
+        return 1
+    state = boot.status()
+    if state.get("loaded") and supervisor.pid_alive(state.get("pid")):
+        print(f"Already running (pid {state.get('pid')}).")
+        return 0
+    out = boot.install(quiet=False)
+    seat = _seat_after_boot(int(out["pid"]), timeout=20)
+    if not seat.get("matches"):
+        raise RuntimeError("launchd started the job, but the seat did not come up.\n"
+                           f"  launchd pid: {out['pid']}\n" + boot._stderr_tail())
+    print(f"Started (pid {seat.get('pid')}). It will start again at login.")
+    return 0
+
+
+def _stop() -> int:
+    if sys.platform != "darwin":
+        print("Stop the foreground process with Ctrl-C in its terminal.")
+        return 1
+    existed = boot.uninstall()
+    print("Stopped. It will not start at login." if existed
+          else "It was not running as a background service.")
+    return 0
+
+
+def _restart(force: bool = False) -> int:
+    if sys.platform != "darwin":
+        print("Restart the foreground process yourself: Ctrl-C, then hermes talvan run.")
+        return 1
+    state = boot.status()
+    if not state.get("installed"):
+        print("No background service is installed. Start one with: hermes talvan start")
+        return 1
+    current = supervisor.read_status() or {}
+    if current.get("state") == "working" and not force:
+        print("It is working on a run. Wait for it to finish, then run this again,\n"
+              "or add --force to stop the run now.")
+        return 1
+    if not state.get("loaded"):
+        out = boot.install(quiet=False)
+        print(f"Started (pid {out.get('pid')}).")
+        return 0
+    done = subprocess.run(["launchctl", "kickstart", "-k", boot.service_name()],
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip() or "unknown error"
+        raise RuntimeError(f"launchctl could not restart the seat: {detail}")
+    print("Restarted. New settings apply.")
     return 0
 
 
@@ -247,13 +465,16 @@ def _pending(clear: bool = False) -> int:
         return 0
     rows = supervisor.list_pending()
     if not rows:
-        print("No asks are waiting for approval.")
+        print("No asks are waiting.")
         return 0
+    print(f"{len(rows)} ask{'' if len(rows) == 1 else 's'} from other people did not run:\n")
     for row in rows:
         print(f"- {row.get('at') or '?'}  {row.get('asker_name') or row.get('asker_id') or 'someone'}: "
               f"{str(row.get('task') or '').strip()[:200]}")
-        print(f"    run {row.get('run')}  session {row.get('session')}  reason: {row.get('reason')}")
-    print("\nAsk the seat yourself to approve one, or `hermes talvan pending --clear` to forget them.")
+        print(f"    reason: {row.get('reason') or 'not the owner'}")
+    print("\nTo let a person's asks run: approve them in Talvan, and set `release_mode: draft`")
+    print("(`hermes talvan setup`). The server holds their next message for you first.")
+    print("`hermes talvan pending --clear` forgets this local list.")
     return 0
 
 
@@ -266,7 +487,9 @@ def _drafts(one: str = "") -> int:
     folder = supervisor.data_dir() / "drafts"
     files = sorted(folder.glob("*.md")) if folder.is_dir() else []
     if not files:
-        print("No held drafts. The seat writes one when it holds a reply to someone else.")
+        print("No replies are waiting.\n"
+              "The seat saves one here when it answers someone else and cannot show that every\n"
+              "page it used is inside their access.")
         return 0
     if one:
         hit = next((f for f in files if one in f.name), None)
@@ -292,7 +515,8 @@ def _drafts(one: str = "") -> int:
         shown += 1
     if len(files) > shown:
         print(f"\n{len(files) - shown} older draft(s) in {folder}.")
-    print("\n`hermes talvan drafts --id <stem>` prints one in full.")
+    print("\nRead one: hermes talvan drafts --id <stem>")
+    print("Then reply to the person in Talvan, or give the seat a standing grant (README: grants).")
     return 0
 
 
@@ -317,19 +541,20 @@ def gate_warnings(settings) -> list[str]:
     if not settings.personal_agent:
         warnings.append(
             "personal_agent is off: any asker's wake runs a turn with this profile's tools, "
-            "files and memory. Set it (with owner_id) unless this seat is meant for a whole team.")
+            "files and memory. Fix: `hermes talvan setup` turns it on for a personal seat.")
     elif not settings.owner_id and not settings.owner_names:
         warnings.append(
             "personal_agent is on but no owner is configured: the gate fails closed, so every "
-            "non-owner wake is refused and nothing runs. Set owner_id.")
+            "non-owner wake is refused and nothing runs. Fix: `hermes talvan setup` reads your "
+            "user id from the token.")
     elif not settings.owner_id:
         warnings.append(
-            "owner_id is empty: the gate is matching display names, which anyone can set. Pin "
-            "owner_id from `hermes talvan events -n 5`.")
+            "owner_id is empty: the gate is matching display names, which anyone can set. "
+            "Fix: `hermes talvan setup --owner-id usr_…` (or copy it from `hermes talvan events -n 5`).")
     if not settings.personal_agent and settings.release_mode == "draft":
         warnings.append(
             "release_mode is draft but personal_agent is off: the owner gate is not running, so "
-            "draft mode never applies.")
+            "draft mode never applies. Fix: turn the owner rule on in `hermes talvan setup`.")
     return warnings
 
 
@@ -418,6 +643,7 @@ def _doctor(turn_check: bool = False, as_json: bool = False) -> int:
         print(f"Token           {token['hint']} from {token['source']}")
     else:
         print(f"Token           MISSING — {token.get('error')}")
+        print("                Fix: hermes talvan setup")
 
     seat = report.get("seat") or {}
     if seat.get("name"):
@@ -445,13 +671,20 @@ def _doctor(turn_check: bool = False, as_json: bool = False) -> int:
     sup = report["supervisor"]
     print(f"Supervisor      {'running, pid ' + str(sup.get('pid')) if sup.get('running') else 'not running'}"
           f" (state {sup.get('state')})")
+    if not sup.get("running"):
+        print("                Fix: hermes talvan start")
     b = report["boot"]
     print(f"Boot agent      {b['state']}, loaded={b['loaded']}, pid={b['pid']}"
           + ("" if b["installed"] else "  (plist not installed)"))
+    if not b["loaded"]:
+        print("                Fix: hermes talvan start")
     for warning in report["warnings"]:
         print(f"Warning         {warning}")
     print()
-    print("OK" if report["problems"] == 0 else f"{report['problems']} problem(s) above")
+    if report["problems"] == 0:
+        print("OK")
+    else:
+        print(f"{report['problems']} problem(s) above. For a bug report: hermes talvan doctor --json")
     return 0 if report["problems"] == 0 else 1
 
 
@@ -523,13 +756,13 @@ def slash(raw: str) -> str:
     if command in ("status", ""):
         data = supervisor.read_status()
         if not data:
-            return "The Talvan seat has never run here. `hermes talvan token` then `hermes talvan install-boot`."
-        alive = supervisor.pid_alive(data.get("pid"))
-        return (f"Talvan seat: {data.get('state')}"
-                + (f" (pid {data.get('pid')})" if alive else " (not running)")
-                + (f"\nrun: {data.get('run')}  task: {data.get('task')}" if data.get("run") else "")
-                + (f"\nlast wake: {data.get('last_wake_at')}  steps: {data.get('steps')}" if data.get("last_wake_at") else "")
-                + (f"\nlast error: {data.get('last_error')}" if data.get("last_error") else ""))
+            return "The Talvan seat has never run here. Run `hermes talvan setup`."
+        settings = load_settings()
+        return "\n".join(guide.status_lines(
+            version=supervisor.VERSION, status=data,
+            alive=supervisor.pid_alive(data.get("pid")), settings=settings,
+            pending=len(supervisor.list_pending()),
+            drafts=len(list((supervisor.data_dir() / "drafts").glob("*.md")))))
     if command == "doctor":
         import io
         from contextlib import redirect_stdout
