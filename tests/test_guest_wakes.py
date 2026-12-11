@@ -35,6 +35,32 @@ def test_star_admits_everyone_but_is_the_owners_choice():
     assert sup.guest_draft_allowed(settings(release_mode="draft", draft_for="*"), ctx()) is True
 
 
+def test_a_held_ask_never_runs_even_in_draft_mode():
+    s = settings(release_mode="draft", draft_for="*")
+    ask = {**ctx(), "ask_held": True}
+    assert sup.guest_draft_allowed(s, ask) is False
+
+
+def test_an_ask_the_owner_approved_runs_with_no_local_list():
+    s = settings(release_mode="draft", draft_for="")
+    ask = {**ctx(), "ask_held": False}
+    assert sup.guest_draft_allowed(s, ask) is True, "the server's approval is the gate"
+
+
+def test_an_approved_ask_is_still_blocked_by_refuse_mode():
+    s = settings(release_mode="refuse")
+    ask = {**ctx(), "ask_held": False}
+    assert sup.guest_draft_allowed(s, ask) is False
+
+
+def test_a_server_without_the_flag_falls_back_to_the_local_list():
+    # ask_held absent: an older Talvan. The old draft_for behaviour is the only signal.
+    assert sup.guest_draft_allowed(settings(release_mode="draft", draft_for=""),
+                                   ctx()) is False
+    assert sup.guest_draft_allowed(settings(release_mode="draft", draft_for="Connor"),
+                                   ctx()) is True
+
+
 def test_a_guest_turn_gets_the_guest_toolsets_and_the_owner_does_not():
     obj = sup.Seat.__new__(sup.Seat)
     obj.settings = settings(guest_toolsets="web,memory")

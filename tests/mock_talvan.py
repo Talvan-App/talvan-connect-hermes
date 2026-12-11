@@ -41,7 +41,9 @@ class MockTalvan:
     # -- setup ------------------------------------------------------------
     def queue_session(self, title: str, context: str = "", transcript: str = "",
                       tools: Optional[list] = None, steps: int = 0, step_results: bool = True,
-                      run_id: Optional[str] = None, session_id: Optional[str] = None) -> dict:
+                      run_id: Optional[str] = None, session_id: Optional[str] = None,
+                      ask_held: bool = False, asker_id: str = "usr_1",
+                      asker_name: str = "Priya") -> dict:
         self._queued_seq += 1
         n = self._queued_seq
         session_id = session_id or ("ags_test" if n == 1 else f"ags_test_{n}")
@@ -54,6 +56,10 @@ class MockTalvan:
             "product": "tracker",
             "origin": {"kind": "tracker_issue", "issue_id": "iss_1", "label": "ENG-412"},
             "state_reason": None,
+            "asked_by": asker_id,
+            "asker_name": asker_name,
+            "ask_held": ask_held,
+            "asker_relation": "owner" if asker_id == "usr_owner" else "member",
         }
         self.sessions[session_id] = session
         self.contexts[session_id] = {"context": context, "transcript": transcript,
@@ -182,7 +188,11 @@ class MockTalvan:
                         session = mock._session(run["id"])
                         wake = {"run": run, "seq": run["seq"], "session": session["id"],
                                 "agent": "agt_1", "task": session["title"],
-                                "asker": {"id": "usr_1", "name": "Priya"}, "product": "tracker",
+                                "asker": {"id": session.get("asked_by") or "usr_1",
+                                          "name": session.get("asker_name") or "Priya"},
+                                "owner": {"id": "usr_owner", "name": "Alex Maxwell"},
+                                "ask_held": session.get("ask_held", False),
+                                "product": "tracker",
                                 "budget": {"unit": "steps", "run_cap": 40, "left": 33},
                                 "refs": []}
                         return self._json(200, {"run": run, "wake": wake})
@@ -234,7 +244,10 @@ class MockTalvan:
         return {
             "run": {"id": run_id},
             "agent": {"id": "agt_1", "name": "Fixer", "handle": "fixer"},
-            "asker": {"id": "usr_1", "name": "Priya"},
+            "asker": {"id": session.get("asked_by") or "usr_1",
+                      "name": session.get("asker_name") or "Priya"},
+            "owner": {"id": "usr_owner", "name": "Alex Maxwell"},
+            "ask_held": session.get("ask_held", False),
             "session": session,
             "context": context.get("context", ""),
             "system": "You are an agent.",

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0 — 2026-12-11
+
+Owner approval is the ask gate.
+
+Talvan holds a message from anyone but the owner (`ask_held`) and starts no
+run until the owner approves it there (ENG-35). The seat now checks that flag
+itself: `ask_held: true` runs no turn even in draft mode, and `ask_held: false`
+is an approved ask that may run. `release_mode: draft` accepts approved
+non-owner asks; `refuse` stays a hard local block, even after approval.
+`draft_for` is now a legacy fallback only, used when Talvan does not send the
+flag — it can no longer widen what the owner approved. A seat with no owner
+fails closed even when a server says the ask is approved.
+
+The doctor no longer warns that draft mode is closed with an empty
+`draft_for`; approval comes from Talvan. 124 tests.
+
 ## 0.4.1 — 2026-12-11
 
 Test-only. 0.4.0's release check was red on one flaky test under load: the

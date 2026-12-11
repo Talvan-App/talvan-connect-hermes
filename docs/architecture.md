@@ -64,16 +64,19 @@ did.
 
 1. **Token scope.** `tvr_…` resolves to one runtime and reaches only
    `/v1/ai-agent-runtime/*`. It is not a person's session and carries no scopes.
-2. **Owner gate.** With `personal_agent: true`, a wake whose `asker.id` is not
+2. **Owner approval of the ask.** Talvan holds a message from anyone but the
+   owner (`ask_held`) and starts no run until the owner approves it there
+   (ENG-35). The seat checks the flag too: a held wake runs no turn.
+3. **Owner gate.** With `personal_agent: true`, a wake whose `asker.id` is not
    `owner_id` runs **no turn**; the ask is queued and the session gets one line.
    No owner configured means nothing runs. This is the boundary that protects
    the machine's terminal, files and memory, which Talvan cannot see.
-3. **Release gate.** With `release_mode: draft`, a non-owner ask may run, but a
-   reply is only posted if every scope label it declares in
+4. **Release gate.** With `release_mode: draft`, an ask the owner approved may
+   run, but a reply is only posted if every scope label it declares in
    `<!-- drew_on: … -->` is inside the asker's scope. Five never-release classes
    are a constant in code; no grant widens them.
 
-The first two are cheap to test and are the reason the plugin's tests exist.
+The first three are cheap to test and are the reason the plugin's tests exist.
 
 ## The contract
 

@@ -20,12 +20,18 @@ Two boundaries keep that power bounded:
    session gets one honest sentence. With no owner configured, the gate fails
    closed and nothing runs. A display-name match is a weaker fallback and is
    logged as such; pin `owner_id`.
+3. **The owner's approval of the ask.** Talvan holds a message from anyone else
+   (`ask_held`) and starts no run until the owner approves it there (ENG-35).
+   The seat checks the flag itself, so a held ask never runs even if a run is
+   delivered by mistake.
 
-`release_mode: draft` is an advanced, off-by-default path: a non-owner ask may
-run, and the reply is held unless every page it drew on is inside the asker's
-scope. A reply that declares no labels is held. The five never-release classes
-(health, money, family, credentials, other people's private messages) are a
-constant in `talvan_linked/release.py`; no grant, scope or ceiling widens them.
+`release_mode: draft` is an advanced, off-by-default path: an ask the owner
+approved may run, and the reply is held unless every page it drew on is inside
+the asker's scope. A reply that declares no labels is held. `release_mode:
+refuse` is a hard local block: no non-owner ask runs, approved or not. The five
+never-release classes (health, money, family, credentials, other people's
+private messages) are a constant in `talvan_linked/release.py`; no grant, scope
+or ceiling widens them.
 
 ## What it does not protect against
 

@@ -326,10 +326,6 @@ def gate_warnings(settings) -> list[str]:
         warnings.append(
             "owner_id is empty: the gate is matching display names, which anyone can set. Pin "
             "owner_id from `hermes talvan events -n 5`.")
-    if settings.release_mode == "draft" and not settings.draft_for:
-        warnings.append(
-            "release_mode is draft but draft_for is empty: draft mode is on and closed, so no "
-            "non-owner ask can wake the seat.")
     if not settings.personal_agent and settings.release_mode == "draft":
         warnings.append(
             "release_mode is draft but personal_agent is off: the owner gate is not running, so "
