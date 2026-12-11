@@ -619,8 +619,13 @@ def diagnose(turn_check: bool = False) -> dict:
     alive = supervisor.pid_alive(status.get("pid"))
     report["supervisor"] = {"running": bool(alive), "pid": status.get("pid"),
                             "state": status.get("state", "never started"),
+                            "version": status.get("version"),
                             "concurrency": status.get("concurrency"),
                             "active": status.get("active") or []}
+    if alive and status.get("version") and status["version"] != supervisor.VERSION:
+        report["warnings"].append(
+            f"the running seat is {status['version']} but {supervisor.VERSION} is installed; "
+            "it keeps the code it started with. Restart when idle: hermes talvan restart")
     b = boot.status()
     report["boot"] = {"state": b["state"], "loaded": b["loaded"], "pid": b["pid"],
                       "installed": b["installed"]}

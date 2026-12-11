@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1 — 2026-12-11
+
+A running seat keeps the code it started with. `hermes talvan` and `doctor` now
+say so when a newer version is installed: "running 0.5.0, installed 0.6.1 —
+restart when idle". No runtime change; 134 tests.
+
 ## 0.6.0 — 2026-12-11
 
 Making it usable without reading the README first.
