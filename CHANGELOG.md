@@ -4,6 +4,8 @@
 
 A seat that is easier to support and harder to misconfigure.
 
+- The seat's issue note is written in three parts, and a note Talvan refuses
+  comes back with its counts and asks the turn to try again (ENG-77).
 - `hermes talvan doctor --json` prints one JSON object: version, token source and
   hint (never the token), seat and machine, turn argv, supervisor and active runs,
   boot agent, warnings and a problem count. That object is what a bug report
