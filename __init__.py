@@ -61,6 +61,91 @@ def register(ctx):  # noqa: D401 - Hermes plugin API
         description="Talvan linked-seat status",
         emoji="🛰️",
     )
+    # Lookups between jobs (ENG-64): no run, no claim, no step. Talvan gates each read and
+    # records it in the agent's activity; record text comes back fenced as untrusted data.
+    ctx.register_tool(
+        name="talvan_get_issue",
+        toolset="talvan",
+        schema={
+            "name": "talvan_get_issue",
+            "description": (
+                "Read one Tracker issue and its comments from Talvan, between jobs: no run and "
+                "no step. Use it before answering anything about an issue. Talvan records the "
+                "read in this agent's activity and may refuse it (the switch off, no read level)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "issue": {"type": "string", "description": "An identifier (ENG-64), an id or a link."},
+                    "comments": {"type": "integer", "description": "How many comments, oldest first (up to 100)."},
+                    "cursor": {"type": "string", "description": "next_cursor from a previous read, for later comments."},
+                    "space": {"type": "string", "description": "Which Tracker, by name or id, when the person is in more than one."},
+                },
+                "required": ["issue"],
+                "additionalProperties": False,
+            },
+        },
+        handler=tool.get_issue_handler,
+        description="Read one Tracker issue between jobs",
+        emoji="🔎",
+    )
+    ctx.register_tool(
+        name="talvan_search_issues",
+        toolset="talvan",
+        schema={
+            "name": "talvan_search_issues",
+            "description": (
+                "Search Tracker between jobs, by words and filters: phrase, team, project, "
+                "status, assignee, delegate, updated since, label, priority, or `mine` for the "
+                "issues this agent filed or was handed. No run and no step."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "q": {"type": "string", "description": "Words in the title or description."},
+                    "mine": {"type": "boolean", "description": "Only issues this agent filed or was handed."},
+                    "team": {"type": "string", "description": "A team's key (ENG), name or id."},
+                    "project": {"type": "string", "description": "A project's name or id."},
+                    "status": {"type": "string", "description": "A status name (In Progress) or kind (started, open, done)."},
+                    "assignee": {"type": "string", "description": "me, none, @name, an email or a person's id."},
+                    "delegate": {"type": "string", "description": "The agent an issue is handed to."},
+                    "updated_since": {"type": "string", "description": "7d, 24h, 2w, a date or an RFC 3339 time."},
+                    "label": {"type": "string", "description": "A label's name or id."},
+                    "priority": {"type": "integer", "description": "0 none, 1 urgent, 2 high, 3 medium, 4 low."},
+                    "limit": {"type": "integer", "description": "How many issues (up to 50)."},
+                    "cursor": {"type": "string", "description": "next_cursor from the previous page."},
+                    "space": {"type": "string", "description": "Which Tracker, by name or id."},
+                },
+                "additionalProperties": False,
+            },
+        },
+        handler=tool.search_issues_handler,
+        description="Search Tracker between jobs",
+        emoji="🗂️",
+    )
+    ctx.register_tool(
+        name="talvan_receipt",
+        toolset="talvan",
+        schema={
+            "name": "talvan_receipt",
+            "description": (
+                "Read what a finished run did from Talvan's stored rows, by run (agr_…) or the "
+                "session (ags_…) that hands one back. Works after the run has ended and given "
+                "its lease back. No run of your own is needed."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "run": {"type": "string", "description": "The run (agr_…) or session (ags_…) to read."},
+                },
+                "required": ["run"],
+                "additionalProperties": False,
+            },
+        },
+        handler=tool.receipt_handler,
+        description="Read a finished Talvan run back",
+        emoji="🧾",
+    )
 
 
 __all__ = ["register", "PLUGIN_ID"]

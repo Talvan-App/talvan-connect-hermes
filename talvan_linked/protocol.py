@@ -49,6 +49,28 @@ class RunClosed(TalvanError):
     """409 run_closed: the run or its lease is gone; stop working it."""
 
 
+# The codes Talvan's lookup gate answers with (ENG-64). Each is a 403 (or a 429 for the rate cap)
+# whose `error` is one plain sentence for a person, and none of them means the token is gone: a
+# seat that reads these as `Refused` would stop itself for a switch somebody turned off.
+GATE_CODES = frozenset({
+    "lookups_off",           # the agent's "look things up between jobs" switch is off
+    "no_tracker_read",       # the Tracker read tools are off for this agent
+    "read_needs_approval",   # the read tool asks a person first; a lookup has nobody to ask
+    "not_in_tracker",        # the agent doesn't work in Tracker at all
+    "not_linked",            # not a linked seat
+    "no_owner",              # no person for the seat to read as
+    "lookup_rate_limited",   # more reads in a minute than a seat may make
+})
+
+
+class Blocked(TalvanError):
+    """A gate said no: the read is not allowed right now, and it is not a revoked token.
+
+    ``message`` is Talvan's own one sentence, which is the whole answer to show the model or the
+    person; nothing here should stop the seat or make it wait and retry.
+    """
+
+
 class Transient(TalvanError):
     """5xx, 429, a timeout or a socket error: worth retrying."""
 
@@ -70,6 +92,9 @@ def classify(status: int, body: str) -> TalvanError:
         pass
     if status == 403 and code == "agent_paused":
         return Paused(status, message, code)
+    if code in GATE_CODES:
+        # A gate, not a revoked token: the sentence is the whole answer and nothing retries it.
+        return Blocked(status, message, code)
     if status in (401, 403):
         return Refused(status, message, code)
     if status == 409:
@@ -77,6 +102,25 @@ def classify(status: int, body: str) -> TalvanError:
     if status == 429 or status >= 500:
         return Transient(status, message, code)
     return TalvanError(status, message, code)
+
+
+def _query(fields: Optional[dict] = None) -> str:
+    """A lookup's query string, with nothing empty in it.
+
+    `True` is sent as `true`: the route parses these with serde, which does not know Python's
+    spelling, and an unreadable flag would turn `mine` into a 400 instead of an answer.
+    """
+    clean: dict[str, str] = {}
+    for key, value in (fields or {}).items():
+        if value is None or value == "":
+            continue
+        if isinstance(value, bool):
+            clean[key] = "true" if value else "false"
+        elif isinstance(value, (list, tuple)):
+            clean[key] = ",".join(str(v) for v in value if v not in (None, ""))
+        else:
+            clean[key] = str(value)
+    return f"?{urllib.parse.urlencode(clean)}" if clean else ""
 
 
 class Client:
@@ -132,6 +176,34 @@ class Client:
         gave its lease back is still readable (ENG-45). Takes a run (`agr_…`) or the session
         (`ags_…`) a delegated or self-started ask hands back, answered for its latest run."""
         _, data = self._get(f"/v1/ai-agent-runtime/runs/{urllib.parse.quote(run)}/receipt", timeout=30)
+        return data or {}
+
+    # -- lookups, between jobs (ENG-64) -----------------------------------
+    #
+    # These need no run, no claim and no step: the tvr_ token is the whole credential, Talvan
+    # reads the person from the seat, and every read is recorded in the agent's own activity.
+    # A refusal comes back as `Blocked` with Talvan's one sentence, which is the answer.
+
+    def issues(self, q: Optional[dict] = None) -> dict:
+        """Search Tracker: ``{issues, next_cursor, lookup}``.
+
+        Fields the route takes: ``q`` (words in the title or description), ``team``, ``project``,
+        ``status``, ``assignee``, ``delegate``, ``updated_since``, ``label``, ``priority``,
+        ``mine`` (the issues this agent filed or was handed), ``limit``, ``cursor``, ``space``.
+        """
+        path = "/v1/ai-agent-runtime/tracker/issues" + _query(q)
+        _, data = self._get(path, timeout=30)
+        return data or {}
+
+    def issue(self, issue: str, comments: Optional[int] = None,
+              cursor: Optional[str] = None, space: Optional[str] = None) -> dict:
+        """One issue with its comments: ``{issue, comments, next_cursor, lookup}``.
+
+        ``issue`` is an identifier (``ENG-64``), an id or a link.
+        """
+        path = ("/v1/ai-agent-runtime/tracker/issues/" + urllib.parse.quote(str(issue), safe="")
+                + _query({"comments": comments, "cursor": cursor, "space": space}))
+        _, data = self._get(path, timeout=30)
         return data or {}
 
     def start_session(self, prompt: str, product: Optional[str] = None,

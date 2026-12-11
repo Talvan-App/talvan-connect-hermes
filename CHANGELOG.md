@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.0 — 2026-12-11
+
+A seat can read the record without a job (ENG-64).
+
+- `talvan_get_issue`, `talvan_search_issues` and `talvan_receipt` are tools a
+  turn has: one issue and its comments, a Tracker search by phrase and filters,
+  and a finished run's receipt. No run, no claim, no step — Talvan answers them
+  for the `tvr_` token alone.
+- `hermes talvan issue`, `hermes talvan issues` and the existing `receipt` do the
+  same from the command line.
+- A gate saying no (the look-things-up switch off, the Tracker read level off, a
+  read that wants a person, the one-a-second cap) is one plain sentence, and is
+  its own error class: it never reads as a revoked token, so nothing stops the
+  seat or retries the read.
+- Record text comes back inside `<<<RECORDS … RECORDS>>>`, labelled as data, with
+  the closing marker escaped so an issue's own text cannot end the fence.
+
+151 tests.
+
 ## 0.6.1 — 2026-12-11
 
 A running seat keeps the code it started with. `hermes talvan` and `doctor` now

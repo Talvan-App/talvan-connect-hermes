@@ -30,6 +30,13 @@ class MockTalvan:
         self.work_failures: list[tuple[int, str]] = []
         self.started: list[dict] = []
         self.receipts: dict[str, dict] = {}
+        # Lookups between jobs (ENG-64): the canned record, and the gate that refuses a read.
+        self.lookup_issues: list[dict] = []
+        self.lookup_issue: dict = {}
+        self.lookup_comments: list[dict] = []
+        self.lookup_next_cursor: Optional[str] = None
+        self.lookup_refusal: Optional[tuple[int, dict]] = None
+        self.lookups_made: list[str] = []
         self.session: dict[str, Any] = {}
         self.sessions: dict[str, dict] = {}
         self.contexts: dict[str, dict] = {}
@@ -168,6 +175,31 @@ class MockTalvan:
                             return self._json(409, {"error": "This run's lease has gone; claim it again.",
                                                     "code": "run_closed"})
                         return self._json(200, mock.context_payload(run_id))
+                    if self.path == "/v1/ai-agent-runtime/tracker/issues" or \
+                            self.path.startswith("/v1/ai-agent-runtime/tracker/issues?"):
+                        # ENG-64: a read with no run, no claim and no step.
+                        if mock.lookup_refusal:
+                            status, body = mock.lookup_refusal
+                            return self._json(status, body)
+                        mock.lookups_made.append("tracker_search_issues")
+                        return self._json(200, {
+                            "issues": mock.lookup_issues,
+                            "next_cursor": mock.lookup_next_cursor,
+                            "lookup": {"tool": "tracker_search_issues", "target": "the search"},
+                        })
+                    if self.path.startswith("/v1/ai-agent-runtime/tracker/issues/"):
+                        if mock.lookup_refusal:
+                            status, body = mock.lookup_refusal
+                            return self._json(status, body)
+                        mock.lookups_made.append("tracker_get_issue")
+                        issue = dict(mock.lookup_issue)
+                        return self._json(200, {
+                            "issue": issue,
+                            "comments": mock.lookup_comments,
+                            "next_cursor": mock.lookup_next_cursor,
+                            "lookup": {"tool": "tracker_get_issue",
+                                       "target": issue.get("identifier") or "ENG-1"},
+                        })
                 return self._json(404, {"error": "not found"})
 
             def do_POST(self):

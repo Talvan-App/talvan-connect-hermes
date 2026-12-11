@@ -28,6 +28,20 @@ Declared calls are how the model asks Talvan to act (`tracker_create_issue`,
 `send_*`, …); every call that changes something carries a one-line `why`, which
 is what a person sees on the approval card.
 
+## Reads with no wake
+
+A turn does not always need a job to read the record. Three routes answer for the
+`tvr_` token alone — `GET /tracker/issues`, `GET /tracker/issues/{issue}` and
+`GET /runs/{run}/receipt` — and the plugin offers them as the `talvan_get_issue`,
+`talvan_search_issues` and `talvan_receipt` tools, and as `hermes talvan issue`,
+`issues` and `receipt` (ENG-64). Talvan gates each one (the agent's switch, its
+read level, the person's permissions, one read a second) and records it in the
+agent's activity. A gate saying no is a `Blocked` error carrying one sentence:
+`protocol.py` keeps it apart from `Refused` so a closed switch is never read as a
+revoked token. Record text reaches the model inside `<<<RECORDS … RECORDS>>>`
+with the closing marker escaped, so no issue's text can end the fence and pass
+itself off as the seat's own words.
+
 ## Modules
 
 | module | responsibility | why it is separate |

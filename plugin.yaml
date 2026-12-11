@@ -1,5 +1,5 @@
 name: talvan-linked-seat
-version: "0.6.1"
+version: "0.7.0"
 label: Talvan Connect
 manifest_version: 2
 description: Run a Talvan agent seat on this machine — one outbound long-poll and a 25 s heartbeat per concurrent run, and a real Hermes turn per wake. Talvan keeps the work and the record; this machine does the thinking.
@@ -12,6 +12,9 @@ tags: [talvan, agent, runtime, connector, linked-seat]
 python_dependencies: []
 provides_tools:
   - talvan_status
+  - talvan_get_issue
+  - talvan_search_issues
+  - talvan_receipt
 provides_hooks: []
 capabilities: []
 requires_env: []
