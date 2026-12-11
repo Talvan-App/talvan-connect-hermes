@@ -30,8 +30,14 @@ class Setup(unittest.TestCase):
         self.mock = MockTalvan()
         self.base = self.mock.start()
         self.stdin = sys.stdin
+        self.written = {}
+        self.saved_setter = cli._set_setting
+        if not shutil.which("hermes"):
+            # CI has no Hermes CLI. Keep the wizard's decisions under test without one.
+            cli._set_setting = lambda key, value: self.written.__setitem__(key, value)
 
     def tearDown(self):
+        cli._set_setting = self.saved_setter
         sys.stdin = self.stdin
         self.mock.stop()
         for key, value in self.saved.items():
@@ -60,10 +66,15 @@ class Setup(unittest.TestCase):
         self.assertIn("Done.", out)
         self.assertIn("approve each ask first; replies held for you", out)
 
-        config = Path(self.home, "config.yaml").read_text()
-        self.assertIn("owner_id: usr_owner", config)
-        self.assertIn("personal_agent: true", config)
-        self.assertIn("release_mode: draft", config)
+        config = Path(self.home, "config.yaml")
+        if self.written:
+            self.assertEqual(self.written, {"personal_agent": "true", "release_mode": "draft",
+                                            "owner_id": "usr_owner"})
+        else:
+            text = config.read_text()
+            self.assertIn("owner_id: usr_owner", text)
+            self.assertIn("personal_agent: true", text)
+            self.assertIn("release_mode: draft", text)
 
         env = Path(self.home, ".env")
         self.assertIn(f"TALVAN_RUNTIME_TOKEN={self.mock.token}", env.read_text())
