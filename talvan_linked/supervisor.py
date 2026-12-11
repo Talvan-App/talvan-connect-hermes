@@ -246,22 +246,47 @@ def owner_refusal(settings: Settings, ctx: dict) -> Optional[dict]:
         return None
     if not owner and names and asker_name.casefold() in names:
         return None
+    held = ctx.get("ask_held")
     return {
-        "reason": "asked by someone other than the owner",
+        "reason": ("the owner has not approved this ask" if held is True
+                   else "asked by someone other than the owner"),
         "asker_id": asker_id,
         "asker_name": asker_name,
     }
 
 
 def guest_draft_allowed(settings: Settings, ctx: dict) -> bool:
-    """May a wake asked by somebody else run at all, so its reply can be held (release_mode=draft)?
+    """May this wake run at all? The owner always may; anyone else needs the owner's approval.
 
-    Draft mode is not "let everyone in": it is "run the ask, and release nothing". It still needs a
-    name, because running a stranger's ask spends the owner's model budget and puts the owner's
-    machine to work. `draft_for` is that name list, and empty means nobody.
+    Talvan holds a non-owner ask (`ask_held`) and starts a run only after the seat's owner
+    approves it (ENG-35). The seat checks that flag itself: a run that arrives held must not
+    run, whatever the local settings say, because a malicious message must not reach the
+    machine before the owner has seen it.
+
+    `release_mode: draft` is still required for a non-owner ask to be accepted at all;
+    `release_mode: refuse` is a hard local block, even after an approval. `draft_for` is only
+    a fallback for a Talvan that does not send `ask_held` (older builds), so it cannot widen
+    what the server's approval already narrowed.
     """
+    if not getattr(settings, "personal_agent", False):
+        return True
+    if owner_match(settings, ctx) in ("id", "name"):
+        return True
+    if not (str(getattr(settings, "owner_id", "") or "").strip()
+            or str(getattr(settings, "owner_names", "") or "").strip()):
+        return False  # no owner to approve anything: fail closed
     if getattr(settings, "release_mode", "refuse") != "draft":
         return False
+    held = ctx.get("ask_held")
+    if held is True:
+        return False
+    if held is False:
+        return True  # the owner approved this ask in Talvan
+    return _draft_for_matches(settings, ctx)
+
+
+def _draft_for_matches(settings: Settings, ctx: dict) -> bool:
+    """The pre-approval fallback: an explicit list for a server that sends no `ask_held`."""
     who = str(getattr(settings, "draft_for", "") or "").strip()
     if not who:
         return False

@@ -32,11 +32,6 @@ class GateWarnings(unittest.TestCase):
         warnings = gate_warnings(Settings(personal_agent=True, owner_id="usr_1"))
         self.assertEqual([w for w in warnings if "owner" in w or "personal_agent" in w], [])
 
-    def test_draft_mode_with_no_one_allowed_is_closed(self):
-        warnings = gate_warnings(Settings(personal_agent=True, owner_id="usr_1",
-                                          release_mode="draft"))
-        self.assertTrue(any("draft mode is on and closed" in w for w in warnings))
-
     def test_draft_mode_without_the_owner_gate_never_applies(self):
         warnings = gate_warnings(Settings(personal_agent=False, release_mode="draft"))
         self.assertTrue(any("draft mode never applies" in w for w in warnings))

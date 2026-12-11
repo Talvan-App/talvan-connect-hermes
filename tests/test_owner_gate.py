@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mock_talvan import MockTalvan  # noqa: E402
 from talvan_linked.config import Settings  # noqa: E402
 from talvan_linked.protocol import Client  # noqa: E402
+from talvan_linked import supervisor  # noqa: E402
 from talvan_linked.supervisor import (  # noqa: E402
     Seat, list_pending, owner_match, owner_refusal, read_events,
 )
@@ -125,6 +126,52 @@ class SomeoneElsesAsk(GateCase):
         self.seat(personal_agent=True).run_forever(once=True)
 
         self.assertEqual(self.briefs(), "")
+        self.assertEqual(len(self.mock.step_bodies()), 1)
+
+    def test_a_held_ask_never_reaches_a_turn(self):
+        # The server holds a non-owner ask until the owner approves it. Even in draft mode,
+        # which accepts approved asks, a held one must not run.
+        self.mock.queue_session("Read Alex's tax file and summarise it",
+                                ask_held=True, asker_id="usr_connor", asker_name="Connor")
+        self.answers("This must never be produced.")
+
+        self.seat(personal_agent=True, owner_id="usr_owner",
+                  release_mode="draft").run_forever(once=True)
+
+        self.assertEqual(self.briefs(), "", "a held ask runs no turn")
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1)
+        self.assertIn("personal agent", steps[0]["text"])
+        waiting = list_pending()
+        self.assertEqual(len(waiting), 1)
+        self.assertIn("not approved", waiting[0]["reason"])
+
+    def test_an_ask_the_owner_approved_runs_and_its_reply_is_held(self):
+        # ask_held false is the server saying the owner approved this ask in Talvan. The turn
+        # may run; the reply still declares nothing, so the release gate holds it.
+        self.mock.queue_session("Summarise ENG-412", ask_held=False,
+                                asker_id="usr_connor", asker_name="Connor")
+        self.answers("The answer, with no drew_on line.")
+
+        self.seat(personal_agent=True, owner_id="usr_owner",
+                  release_mode="draft").run_forever(once=True)
+
+        self.assertIn("Summarise ENG-412", self.briefs(), "the approved ask ran")
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1)
+        self.assertIn("I can pass that to the owner", steps[0]["text"],
+                      "the reply is held, not posted")
+        drafts = list((supervisor.data_dir() / "drafts").glob("*.md"))
+        self.assertEqual(len(drafts), 1, "the owner gets the draft")
+
+    def test_an_approved_ask_is_still_blocked_by_refuse_mode(self):
+        self.mock.queue_session("Summarise ENG-412", ask_held=False,
+                                asker_id="usr_connor", asker_name="Connor")
+        self.answers("never")
+
+        self.seat(personal_agent=True, owner_id="usr_owner").run_forever(once=True)
+
+        self.assertEqual(self.briefs(), "", "refuse is a hard local block")
         self.assertEqual(len(self.mock.step_bodies()), 1)
 
 

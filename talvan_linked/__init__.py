@@ -6,4 +6,4 @@ The version lives here so the code, the manifest and the repo tag cannot drift: 
 
 __all__ = ["config", "protocol", "prompt", "hermes_turn", "supervisor", "secrets", "boot",
            "cli", "tool", "release", "__version__"]
-__version__ = "0.4.1"
+__version__ = "0.5.0"

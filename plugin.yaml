@@ -1,5 +1,5 @@
 name: talvan-linked-seat
-version: "0.4.1"
+version: "0.5.0"
 label: Talvan Connect
 manifest_version: 2
 description: Run a Talvan agent seat on this machine — one outbound long-poll and a 25 s heartbeat per concurrent run, and a real Hermes turn per wake. Talvan keeps the work and the record; this machine does the thinking.
@@ -110,12 +110,12 @@ config_schema:
     type: str
     default: "refuse"
     label: Non-owner asks
-    description: "refuse (default): a wake from anyone but the owner runs nothing and is queued for the owner. draft: it runs with the owner's context, and the reply is held unless scope labels release it."
+    description: "refuse (default): a wake from anyone but the owner runs nothing, even an ask the owner approved in Talvan. draft: an ask the owner approved may run with the owner's context, and the reply is held unless scope labels release it."
   draft_for:
     type: str
     default: ""
-    label: Who may wake a draft seat
-    description: "Ids or display names, comma-separated; * means everyone whose ask reaches the seat. Empty (default) means nobody, so draft mode ships closed."
+    label: Legacy allowlist for a server without ask approval
+    description: "Only used when Talvan does not send ask_held (older builds). Ids or display names, comma-separated; * means everyone. Empty (default) means nobody. With ask approval, the owner's approval in Talvan is the gate, and this list cannot widen it."
   guest_toolsets:
     type: str
     default: ""

@@ -87,6 +87,12 @@ owner. Talvan fences other people's words as data and gates its own tools, but
 it cannot gate tools it never sees — this machine's terminal, files and memory
 are outside its reach — so the gate lives here and **fails closed**.
 
+A message from anyone else is held by Talvan (`ask_held`) and starts no turn
+until the owner approves it in Talvan. Talvan sends that state with the run,
+and the seat checks it too: a held ask never reaches this machine even if a run
+is delivered by mistake. Approval gates the message; the release gate below
+gates the reply.
+
 ```bash
 hermes plugins config talvan-linked-seat      # or:
 hermes config set plugins.entries.talvan-linked-seat.settings.personal_agent true
@@ -107,7 +113,8 @@ A refused wake runs **no turn**, so nothing on this machine is touched. The ask
 is queued in `plugin-data/talvan-linked-seat/pending/`, a local notification
 fires, and the session receives one honest line so the asker is never left in
 silence. The owner's next turn sees the queued asks in its brief as data, not
-instructions.
+instructions. **A held ask (`ask_held`) is refused the same way, even in draft
+mode**: the owner's approval in Talvan is what turns `ask_held` false.
 
 ```bash
 hermes talvan pending          # what is waiting for the owner
@@ -120,9 +127,11 @@ takes effect on the next start — and never restart the seat mid-turn.
 
 ## Releasing a reply to someone else
 
-`release_mode: draft` (off by default) lets a non-owner ask run. The reply is
-then held unless every page it drew on is inside the asker's scope. The reply
-declares what it used on its own last line, invisible to the reader:
+`release_mode: draft` (off by default) accepts a non-owner ask **after** the
+owner approves it in Talvan, and then runs it. The reply is held unless every
+page it drew on is inside the asker's scope. `refuse` is a hard local block: no
+non-owner ask runs, approved or not. The reply declares what it used on its own
+last line, invisible to the reader:
 
 ```
 <!-- drew_on: project:talvan, project:alpha -->
@@ -141,11 +150,12 @@ The five never-release classes — health, money, family, credentials, other
 people's private messages — are a constant in `talvan_linked/release.py`.
 No grant, scope, ceiling or owner setting widens them.
 
-- `draft_for` names who may wake a draft seat at all (`*` for everyone). Empty
-  means nobody: the feature is on, and closed.
+- `draft_for` is a legacy fallback only for a Talvan that does not send
+  `ask_held` (older builds): names or ids who may wake a draft seat, `*` for
+  everyone. With ask approval it cannot widen what the owner approved.
 - `hermes talvan drafts` lists held replies; `hermes talvan drafts --id <id>`
-  prints one. Approving one today is the owner reading it and replying himself;
-  Talvan's own approval card and ledger land server-side.
+  prints one. Approving the reply is the owner reading it and answering himself;
+  the approve-the-message card is Talvan's (ENG-35).
 - Standing grants live in `plugin-data/talvan-linked-seat/grants.json` (or
   `grants_path`), one entry per asker:
 
@@ -243,8 +253,8 @@ Secrets go to the profile's `.env`, never `config.yaml`.
 | `owner_names` | empty | weaker fallback while `owner_id` is unknown |
 | `owner_display_name` | empty | how the owner is named to a colleague; empty reads "the owner" |
 | `labels_db` | empty | optional SQLite sidecar of page scope labels |
-| `release_mode` | `refuse` | `refuse` or `draft` for non-owner asks |
-| `draft_for` | empty | who may wake a draft seat; `*` for everyone, empty for nobody |
+| `release_mode` | `refuse` | `refuse` blocks every non-owner ask; `draft` accepts an ask the owner approved and holds its reply |
+| `draft_for` | empty | legacy fallback for a server without `ask_held`: who may wake a draft seat; `*` for everyone, empty for nobody |
 | `guest_toolsets` | empty | optional narrower `-t` list for a guest turn |
 | `grants_path` | empty | standing grants; empty reads `plugin-data/…/grants.json` |
 | `session_source` | `cli` | the `--source` label for each turn; the seat falls back cli → oneshot → tool if the gateway refuses one |
@@ -321,8 +331,9 @@ manifest/settings parity.
 ## Security
 
 A seat holds real power. Read [SECURITY.md](SECURITY.md) before turning on
-`release_mode: draft`. Two boundaries do most of the work: the token's scope,
-and the owner gate that fails closed.
+`release_mode: draft`. Three things do most of the work: the token's scope, the
+owner's approval of anyone else's message, and the seat's owner gate that fails
+closed.
 
 ## Versioning
 
