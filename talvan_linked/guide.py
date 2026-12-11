@@ -66,6 +66,10 @@ def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
         active = status.get("active") or []
         if len(active) > 1:
             lines.append(f"{len(active)} runs at once (up to {status.get('concurrency') or '?'}).")
+        running_version = str(status.get("version") or "")
+        if running_version and running_version != version:
+            lines.append(
+                f"  Version        running {running_version}, installed {version} — restart when idle")
         lines.append("")
         lines.append(f"  Who can ask    {who_can_ask(settings)}")
         lines.append(f"  Other people   {other_people(settings)}")

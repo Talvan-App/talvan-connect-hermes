@@ -60,3 +60,11 @@ def test_every_gate_warning_carries_a_fix():
         warnings = cli.gate_warnings(current)
         assert warnings, current
         assert all("Fix:" in warning for warning in warnings), warnings
+
+
+def test_a_running_seat_on_older_code_is_named():
+    text = "\n".join(guide.status_lines(
+        version="0.6.1", status={"state": "idle", "pid": 7, "version": "0.5.0"},
+        alive=True, settings=settings()))
+    assert "running 0.5.0, installed 0.6.1" in text
+    assert "restart when idle" in text

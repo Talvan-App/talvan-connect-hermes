@@ -20,7 +20,7 @@ GET  /v1/ai-agent-runtime/runs                     → open runs, to re-attach a
 ```
 
 - Plugin id: `talvan-linked-seat` (shown as **Talvan Connect**)
-- Version: 0.6.0 · MIT · Python standard library only
+- Version: 0.6.1 · MIT · Python standard library only
 - Requires Hermes ≥ 0.23 (developed against 0.23.6) and `plugins.isolation: in_process` (the `hermes talvan`
   command does not exist under plugin-host isolation)
 - macOS for the boot agent (launchd); on Linux run the loop under systemd
