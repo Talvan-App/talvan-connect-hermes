@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1 — 2026-12-11
+
+Test-only. 0.4.0's release check was red on one flaky test under load: the
+heartbeat-progress test gave a turn 2.2 seconds and a loaded machine could finish
+it before a second heartbeat landed. The turn now runs for four seconds, which is
+what the test meant to prove. No runtime change; the suite is 118 tests.
+
 ## 0.4.0 — 2026-12-11
 
 A seat that is easier to support and harder to misconfigure.
