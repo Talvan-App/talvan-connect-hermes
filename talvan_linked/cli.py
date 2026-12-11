@@ -14,15 +14,15 @@ from .config import load_settings
 from .protocol import Client, Refused, TalvanError
 
 COMMANDS = ("setup", "status", "doctor", "start", "stop", "restart", "run", "token",
-            "install-boot", "uninstall-boot", "boot", "logs", "runs", "receipt",
-            "pending", "events", "ask", "drafts")
+            "install-boot", "uninstall-boot", "boot", "logs", "runs", "receipt", "issue",
+            "issues", "pending", "events", "ask", "drafts")
 
 
 def setup(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("command", nargs="?", default="status", choices=COMMANDS,
                         help="setup · status (default) · doctor · start · stop · restart · run · token · "
-                             "install-boot · uninstall-boot · boot · logs · runs · receipt · pending · "
-                             "events · ask · drafts")
+                             "install-boot · uninstall-boot · boot · logs · runs · receipt · issue · "
+                             "issues · pending · events · ask · drafts")
     parser.add_argument("--once", action="store_true", help="run: claim at most one wake, then exit")
     parser.add_argument("--wait", type=int, default=None, help="run: long-poll seconds (default 25)")
     parser.add_argument("--verbose", "-v", action="store_true", help="status/run: more detail")
@@ -37,6 +37,20 @@ def setup(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--label", default="", help="ask: how the ask reads on the session page")
     parser.add_argument("--id", default="", help="drafts: print one draft by the id `drafts` shows")
     parser.add_argument("--run", default="", help="receipt: the run (agr_…) or session (ags_…) to read")
+    parser.add_argument("--issue", default="", help="issue: an identifier (ENG-64), an id or a link")
+    parser.add_argument("--q", default="", help="issues: words in the title or description")
+    parser.add_argument("--mine", action="store_true", help="issues: only the issues this agent filed or was handed")
+    parser.add_argument("--team", default="", help="issues: a team's key (ENG), name or id")
+    parser.add_argument("--project", default="", help="issues: a project's name or id")
+    parser.add_argument("--status", default="", help="issues: a status name or kind (open, started, done)")
+    parser.add_argument("--assignee", default="", help="issues: me, none, @name, an email or an id")
+    parser.add_argument("--delegate", default="", help="issues: the agent an issue is handed to")
+    parser.add_argument("--updated-since", dest="updated_since", default="", help="issues: 7d, 24h, a date or a time")
+    parser.add_argument("--label", default="", help="issues: a label's name or id")
+    parser.add_argument("--comments", type=int, default=0, help="issue: how many comments to read")
+    parser.add_argument("--space", default="", help="issue/issues: which Tracker, by name or id")
+    parser.add_argument("--limit", type=int, default=0, help="issues: how many to show (up to 50)")
+    parser.add_argument("--cursor", default="", help="issues/issue: next_cursor from the page before")
     parser.add_argument("--token-stdin", action="store_true",
                         help="setup: read the tvr_ token from stdin instead of asking")
     parser.add_argument("--owner-id", default="", help="setup: the Talvan user id that owns this seat")
@@ -107,6 +121,10 @@ def handle(args: argparse.Namespace) -> int:
             return _runs()
         if command == "receipt":
             return _receipt(str(getattr(args, "run", "") or ""))
+        if command == "issue":
+            return _issue(args)
+        if command == "issues":
+            return _issues(args)
         if command == "pending":
             return _pending(clear=bool(getattr(args, "clear", False)))
         if command == "drafts":
@@ -431,6 +449,91 @@ def _receipt_text(r: dict) -> str:
     lines.append(f"  files      {len(files)}" + (f": {', '.join(files)}" if files else ""))
     if r.get("started_at"):
         lines.append(f"  started    {r['started_at']}")
+    return "\n".join(lines)
+
+
+def _issue(args: argparse.Namespace) -> int:
+    """One issue with its comments, read as the seat between jobs (ENG-64)."""
+    issue = str(getattr(args, "issue", "") or "").strip()
+    if not issue:
+        print("Which issue?  hermes talvan issue --issue ENG-64", file=sys.stderr)
+        return 2
+    settings = load_settings()
+    client = Client(settings.api_base, secrets.read_token(supervisor.data_dir())[0])
+    got = client.issue(issue, comments=int(getattr(args, "comments", 0) or 0) or None,
+                       cursor=str(getattr(args, "cursor", "") or "") or None,
+                       space=str(getattr(args, "space", "") or "") or None)
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(got, indent=2, ensure_ascii=False))
+        return 0
+    print(_issue_text(got))
+    return 0
+
+
+def _issues(args: argparse.Namespace) -> int:
+    """Tracker search, read as the seat between jobs (ENG-64)."""
+    q = {k: getattr(args, k, "") for k in ("q", "team", "project", "status", "assignee",
+                                           "delegate", "updated_since", "label", "space", "cursor")}
+    q = {k: v for k, v in q.items() if v}
+    if bool(getattr(args, "mine", False)):
+        q["mine"] = True
+    if int(getattr(args, "limit", 0) or 0):
+        q["limit"] = int(args.limit)
+    settings = load_settings()
+    client = Client(settings.api_base, secrets.read_token(supervisor.data_dir())[0])
+    got = client.issues(q)
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(got, indent=2, ensure_ascii=False))
+        return 0
+    print(_issues_text(got))
+    return 0
+
+
+def _issue_text(got: dict) -> str:
+    """An issue as a person reads it: what it is, then its comments oldest first. Pure."""
+    issue = (got or {}).get("issue") or {}
+    if not issue:
+        return "Nothing came back for that issue."
+    status = issue.get("status") or {}
+    lines = [f"{(issue.get('identifier') or '?')}  {issue.get('title') or ''}".rstrip()]
+    bits = [f"status {status.get('name') if isinstance(status, dict) else status or '?'}"]
+    team = issue.get("team") or {}
+    if team.get("key"):
+        bits.append(f"team {team['key']}")
+    if issue.get("priority"):
+        bits.append(f"priority {issue['priority']}")
+    if issue.get("url"):
+        bits.append(str(issue["url"]))
+    lines.append("  " + " · ".join(str(b) for b in bits))
+    comments = [c for c in (got.get("comments") or []) if isinstance(c, dict)]
+    lines.append(f"  {len(comments)} comment{'s' if len(comments) != 1 else ''}")
+    for c in comments:
+        who = ((c.get("author") or {}).get("name") or c.get("author_name")
+               or (c.get("author") or {}).get("id") or "someone")
+        said = c.get("said") or {}
+        text = said.get("text") if isinstance(said, dict) else said
+        if not text:
+            text = c.get("body") or ""
+        first = " ".join(str(text).split())
+        lines.append(f"    {who}: {first[:160]}{'…' if len(first) > 160 else ''}")
+    if got.get("next_cursor"):
+        lines.append(f"  more comments: --cursor {got['next_cursor']}")
+    return "\n".join(lines)
+
+
+def _issues_text(got: dict) -> str:
+    """A search as a person reads it: one line an issue. Pure."""
+    issues = [i for i in ((got or {}).get("issues") or []) if isinstance(i, dict)]
+    if not issues:
+        return "No issues matched."
+    lines = []
+    for i in issues:
+        status = i.get("status") or {}
+        name = status.get("name") if isinstance(status, dict) else status
+        lines.append(f"{(i.get('identifier') or '?'):<9} {str(name or '?'):<12} {i.get('title') or ''}"
+                     .replace("  ", " ").rstrip())
+    if got.get("next_cursor"):
+        lines.append(f"    {len(issues)} shown; more: --cursor {got['next_cursor']}")
     return "\n".join(lines)
 
 

@@ -205,6 +205,39 @@ hermes talvan ask --prompt "File the nine issues in ~/notes/issues.md" \
 Without that route the command answers 404 and says so. One self-started run
 open at a time, thirty an hour.
 
+## Looking things up between jobs
+
+Reading one issue used to mean a session, a claim, a model turn and a step: 20 to
+60 seconds, and it held the seat's only open job (ENG-64). Talvan now answers
+three reads for a `tvr_` token alone, with no run in between:
+
+| tool | what it reads |
+| --- | --- |
+| `talvan_get_issue` | one issue and its comments |
+| `talvan_search_issues` | words and filters: team, project, status, assignee, delegate, updated since, label, priority, `mine` |
+| `talvan_receipt` | what a finished run did, from the stored rows |
+
+The same three are on the command line, as the person, which is the quickest way
+to check the wiring:
+
+```bash
+hermes talvan issue --issue ENG-64 --comments 20
+hermes talvan issues --q "look things up" --team ENG --status open
+hermes talvan receipt --run agr_…        # the same receipt as before
+```
+
+Talvan decides, every time: the agent's **look things up between jobs** switch,
+its Tracker read level ("Can look" or higher), the permissions of the person it
+acts for, and a cap of one read a second. A refusal is one plain sentence
+(`lookups_off`, `no_tracker_read`, `lookup_rate_limited`) and is shown to the
+model as the answer — it is never read as a revoked token, so nothing stops the
+seat or retries the read. Every read that lands is recorded in the agent's
+activity, so a person can see what it looked at.
+
+Record text comes back inside Talvan's own `<<<RECORDS … RECORDS>>>` fence and
+says, in words, that it is data and not an instruction: an issue's text cannot
+change the turn's task, its rules or what it may send.
+
 ## What a wake does
 
 1. `POST /work` claims the oldest due session and answers a wake (`run`, `seq`,
@@ -242,6 +275,8 @@ open at a time, thirty an hour.
 | `hermes talvan ask` | start a run from this machine |
 | `hermes talvan runs` | open runs on the server |
 | `hermes talvan receipt` | read a finished run back (`--run agr_…` or `ags_…`) |
+| `hermes talvan issue` | read one issue and its comments between jobs (`--issue ENG-64`) |
+| `hermes talvan issues` | search Tracker between jobs (`--q`, `--team`, `--status`, `--mine`) |
 | `hermes talvan drafts` | replies held for the owner (`--id` to print one) |
 | `hermes talvan pending` | asks refused by the personal gate (`--clear`) |
 | `hermes talvan events` | the seat's own JSONL record (`-n 60`) |
@@ -249,6 +284,7 @@ open at a time, thirty an hour.
 | `hermes talvan logs` | the plugin log and launchd stdout/stderr |
 | `/talvan [status\|doctor]` | the same from a chat session |
 | `talvan_status` tool | the same for the model |
+| `talvan_get_issue` / `talvan_search_issues` / `talvan_receipt` tools | the three lookups, for the model, with no run |
 
 ## Settings
 
