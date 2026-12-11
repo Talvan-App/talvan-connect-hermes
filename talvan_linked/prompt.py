@@ -22,6 +22,11 @@ MAX_CALLS = 12
 WHY_MAX = 200
 TEXT_MAX = 4000
 
+# The words every wording of Talvan's refusal carries (ENG-77): the note is one line, a short body
+# and details. Matching the phrase rather than a whole sentence keeps this working when the
+# sentence around it is reworded.
+NOTE_REFUSAL = "one line, a short body"
+
 _BLOCK = re.compile(r"```(?:talvan(?:-calls)?|json)\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 
 
@@ -106,6 +111,22 @@ def _disclosure_brief(asker: dict, session: dict, owner_label: str = "the owner"
     )
 
 
+def _refused_note(results: Optional[list]) -> str:
+    """The line to add when Talvan refused a note for its shape (ENG-77): the seat makes the call
+    again with the rest in `details`, instead of ending the run without its note. Empty when
+    nothing was refused that way."""
+    for row in results or []:
+        if not isinstance(row, dict) or row.get("ok") is not False:
+            continue
+        error = row.get("error")
+        said = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False, default=str)
+        if NOTE_REFUSAL in said:
+            return ("Talvan refused your note: " + said.strip()[:600] + " Make the call again, with "
+                    "the summary as one line and a short body and the branch names, commits, check "
+                    "names and paths in `details`.")
+    return ""
+
+
 def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
                  results: Optional[list] = None, pending: Optional[list] = None,
                  owner_label: str = "the owner") -> str:
@@ -150,6 +171,9 @@ def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
     parts.append("## What has happened so far\n" + (ctx.get("transcript") or "(nothing yet)"))
     if results:
         parts.append("## Results of the action(s) you asked for last turn\n" + json.dumps(results, indent=2, ensure_ascii=False))
+        refused = _refused_note(results)
+        if refused:
+            parts.append(refused)
     if steers:
         said = "\n".join(
             f"- {s.get('name') or 'someone'}: {s.get('text') or s.get('body') or ''}"
@@ -170,8 +194,12 @@ def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
     parts.append(
         "## How to answer\n"
         "1. Do the work with your own tools first. Read what you need; check your claims.\n"
-        "2. Write the answer the person should see. Plain, short, honest: never claim a change "
-        "you only proposed.\n"
+        "2. Write the answer the person should see. Honest: never claim a change "
+        "you only proposed. When a call puts words on an issue, the note is three parts: "
+        "one line on what changed or where it stopped, a short body on what it means and "
+        "what the person must do, and the branch names, commits, check names and paths in "
+        "`details`. If Talvan refuses it, the refusal names the counts: move the rest into "
+        "`details` and ask once more.\n"
         "3. If — and only if — the work needs Talvan to do something (write a record, comment on "
         "an issue, send a reply, read a record you cannot reach), end your message with exactly "
         "one fenced block:\n\n"
