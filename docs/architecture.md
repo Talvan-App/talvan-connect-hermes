@@ -11,12 +11,12 @@ Talvan                         this machine
   │────────────────────────────────▶ claim the oldest due session
   │◀──────────────────────────────── {run, session, asker, task, budget}
   │  GET /runs/{run}
-  │────────────────────────────────▶ context, transcript, tools, pending_calls
+  │────────────────────────────────▶ context, transcript, tools, models, routes, pending_calls
   │                                  resume any committed-but-unrun call
-  │                                  build the brief, run `hermes chat --oneshot`
+  │                                  build the brief, walk `routes.order` with `hermes --usage-file … chat --oneshot`
   │  POST /runs/{run}/heartbeat      (every 25 s: lease, cancel, steers, progress)
   │────────────────────────────────▶
-  │  POST /runs/{run}/steps          answer text + optional declared calls
+  │  POST /runs/{run}/steps          answer text + optional declared calls + usage + route
   │────────────────────────────────▶ Talvan runs the calls, returns results
   │◀──────────────────────────────── done? results? next tools?
   │  POST /runs/{run}/end            only to fail or give the run back
@@ -49,7 +49,8 @@ itself off as the seat's own words.
 | `config.py` | `DEFAULTS`, env overrides, `Settings` | one place a setting is born; the manifest and README are checked against it |
 | `protocol.py` | the HTTP client and error classes | the server contract in one file, no retries hidden in call sites |
 | `supervisor.py` | `Status`, `Heartbeat`, `Seat`, the slot pool | the only place that decides what runs and when |
-| `hermes_turn.py` | spawn `hermes chat`, parse its stream | the turn is a subprocess with timers, not a library call; its failure modes are its own |
+| `hermes_turn.py` | spawn `hermes --usage-file … chat`, parse its stream and ledger | the turn is a subprocess with timers, not a library call; its failure modes are its own |
+| `thinking.py` | model order from `models`/`routes`, failure classification, step `usage`/`route` reports | pure translation between Talvan's agent-page order, Hermes' usage ledger and what a step reports |
 | `prompt.py` | build the brief, parse the answer | the prompt is the product surface the model sees; tests pin its phrases |
 | `release.py` | the disclosure decision (`send`/`summarise`/`hold`/`deflect`) | a pure function, deliberately small, shared by the seat and the brief |
 | `secrets.py` | token resolution and redaction | one order, one place to audit |
@@ -129,7 +130,8 @@ inside each run. The mono copy is deleted in the same change; mono keeps the wir
 
 | symptom | where it is handled |
 | --- | --- |
-| turn silent for 180 s / no first event in 600 s | `hermes_turn.py` kills the child, `supervisor._fail_turn` posts what it wrote and names the reason |
+| model fails or goes quiet while an order has a next model | `supervisor.think` moves to the next model in `routes.order` and reports which model was left and why in `route` (and `note` when more than one) |
+| turn silent for 180 s / no first event in 600 s | `hermes_turn.py` kills the child; if another model is in the order `supervisor.think` moves on, otherwise `supervisor._fail_turn` posts what it wrote and names the reason |
 | turn over the hard ceiling | `turn_timeout_seconds` |
 | gateway restart mid-turn | the run is given back; the next wake re-attaches and resumes at the last committed step |
 | second supervisor starts | `flock` makes it wait; `status` shows the holder |

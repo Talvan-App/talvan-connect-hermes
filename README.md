@@ -303,7 +303,7 @@ Secrets go to the profile's `.env`, never `config.yaml`.
 | `turn_first_event_seconds` | 600 | how long a cold model load may take to send its first event |
 | `max_steps_per_wake` | 12 | safety stop for a wake that keeps asking for actions |
 | `concurrency` | 4 | runs driven at once; each holds its own long-poll and heartbeat |
-| `model` / `provider` | empty | empty inherits the profile's default |
+| `model` / `provider` | empty | fallback when Talvan sends no model order for the job; empty inherits the profile's default |
 | `toolsets` | empty | `-t` for the turn |
 | `cwd` | empty | `--in` for the turn |
 | `personal_agent` | false | only the owner's asks run |

@@ -50,7 +50,8 @@ class MockTalvan:
                       tools: Optional[list] = None, steps: int = 0, step_results: bool = True,
                       run_id: Optional[str] = None, session_id: Optional[str] = None,
                       ask_held: bool = False, asker_id: str = "usr_1",
-                      asker_name: str = "Priya") -> dict:
+                      asker_name: str = "Priya", models: Optional[list] = None,
+                      routes: Optional[dict] = None) -> dict:
         self._queued_seq += 1
         n = self._queued_seq
         session_id = session_id or ("ags_test" if n == 1 else f"ags_test_{n}")
@@ -70,7 +71,8 @@ class MockTalvan:
         }
         self.sessions[session_id] = session
         self.contexts[session_id] = {"context": context, "transcript": transcript,
-                                     "tools": tools or []}
+                                     "tools": tools or [], "models": models,
+                                     "routes": routes}
         if n == 1:
             self.session = session
             self._context = self.contexts[session_id]
@@ -273,7 +275,7 @@ class MockTalvan:
     def context_payload(self, run_id: str = "agr_test") -> dict:
         session = dict(self._session(run_id))
         context = self._context_for(run_id)
-        return {
+        payload = {
             "run": {"id": run_id},
             "agent": {"id": "agt_1", "name": "Fixer", "handle": "fixer"},
             "asker": {"id": session.get("asked_by") or "usr_1",
@@ -288,6 +290,13 @@ class MockTalvan:
             "pending_calls": [],
             "budget": {"unit": "steps", "run_cap": 40, "left": 33 - int(session.get("steps") or 0)},
         }
+        # How this job spends to think (ENG-74): the models on, and the order this job tries.
+        # A server that sends neither is an older one, and the seat runs its own model.
+        if context.get("models") is not None:
+            payload["models"] = context["models"]
+        if context.get("routes") is not None:
+            payload["routes"] = context["routes"]
+        return payload
 
     def apply_step(self, run_id: str, body: dict) -> tuple[int, dict]:
         session = self._session(run_id)
@@ -297,7 +306,9 @@ class MockTalvan:
             return 400, {"error": f"This session is at step {expected - 1}; send step {expected}."}
         calls = body.get("calls") or []
         self.steps.append({"run": run_id, "step": step, "text": body.get("text") or "",
-                           "calls": calls})
+                           "calls": calls, "note": body.get("note"),
+                           "usage": body.get("usage"), "route": body.get("route"),
+                           "outcome": body.get("outcome")})
         session["steps"] = step
         results = []
         for call in calls:
@@ -307,7 +318,13 @@ class MockTalvan:
             results.append({"call_id": call.get("id"), "name": name, "ok": True,
                             "output": {"call": name, "echo": call.get("input")}})
         if not calls:
-            session["state"] = "done"
+            outcome = str(body.get("outcome") or "").strip().lower()
+            if outcome in ("failed", "error"):
+                session["state"] = "failed"
+            elif outcome in ("time_limit", "timeout", "timed_out"):
+                session["state"] = "stopped"
+            else:
+                session["state"] = "done"
         done = session["state"] not in ("queued", "working")
         return 200, {"run": run_id, "state": session["state"], "reason": None,
                      "left": 33 - step, "results": results, "changes": [], "steers": [],

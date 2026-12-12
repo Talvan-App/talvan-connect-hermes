@@ -10,6 +10,13 @@ answer, `TALVAN_FAKE_CHUNKS` streams the answer in that many pieces (one every
 `TALVAN_FAKE_CHUNK_SLEEP` seconds) so a turn that keeps talking stays alive, and
 `TALVAN_FAKE_TOOLS` (JSON list of {"name","input"}) emits tool calls first, for the
 progress line's calls and files.
+
+It also stands in for the two things the seat reads from a real turn: the model it
+was pinned to (`-m`/`--provider`, appended to $TALVAN_FAKE_MODELS) and the
+`--usage-file` ledger. `TALVAN_FAKE_FAIL_MODELS` makes a pinned model fail the way
+a provider does (a result carrying an error, and a ledger that says the run
+failed); `TALVAN_FAKE_SERVE_AS` makes the ledger name a model the seat did not ask
+for, which is what Hermes' own backup chain looks like from outside.
 """
 
 import json
@@ -26,8 +33,51 @@ if "--query-file" in argv:
     with open(path, encoding="utf-8") as fh:
         prompt = fh.read()
 
+
+def arg(name: str, default: str = "") -> str:
+    return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else default
+
+
+usage_file = arg("--usage-file")
+asked_model = arg("-m")
+asked_provider = arg("--provider")
+
+models_log = os.environ.get("TALVAN_FAKE_MODELS")
+if models_log:
+    with open(models_log, "a", encoding="utf-8") as fh:
+        fh.write(f"{asked_model}\n")
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def write_ledger(*, failed: bool = False, failure: str = "") -> None:
+    """What Hermes' ``--usage-file`` writes: the model that served, its tokens, its cost."""
+    if not usage_file:
+        return
+    unpriced_models = [
+        m.strip() for m in (os.environ.get("TALVAN_FAKE_UNPRICED_MODELS") or "").split(",") if m.strip()
+    ]
+    unpriced = bool(asked_model and asked_model in unpriced_models)
+    report = {
+        "model": os.environ.get("TALVAN_FAKE_SERVE_AS") or asked_model or "fake-model",
+        "provider": asked_provider or "fake",
+        "estimated_cost_usd": 0.0 if unpriced else float(os.environ.get("TALVAN_FAKE_COST") or 0.02),
+        "input_tokens": 120, "output_tokens": 40, "total_tokens": 160,
+        "api_calls": 1, "session_id": "local-fake",
+        "completed": not failed, "failed": failed,
+    }
+    if unpriced:
+        report["cost_status"] = "unknown"
+    if failure:
+        report["failure"] = failure
+    with open(usage_file, "w", encoding="utf-8") as fh:
+        json.dump(report, fh)
+
+
 log = os.environ.get("TALVAN_FAKE_LOG")
-named_source = argv[argv.index("--source") + 1] if "--source" in argv else ""
+named_source = arg("--source")
 if log:
     with open(log, "a", encoding="utf-8") as fh:
         fh.write(f"===SOURCE {named_source}===\n" + prompt + "\n\n===TURN===\n\n")
@@ -47,21 +97,38 @@ with open(counter_path, "w", encoding="utf-8") as fh:
     fh.write(str(index + 1))
 
 
-def emit(obj):
-    print(json.dumps(obj), flush=True)
-
-
 # A gateway that refuses one session source, so the seat's negotiation is exercised.
 fail_source = os.environ.get("TALVAN_FAKE_FAIL_SOURCE")
-if fail_source:
-    named = argv[argv.index("--source") + 1] if "--source" in argv else ""
-    if named == fail_source:
-        emit({"type": "result", "session_id": "", "exit_code": 1, "text": "",
-              "error": f"Gateway does not support source {named!r}"})
-        raise SystemExit(0)
+if fail_source and named_source == fail_source:
+    emit({"type": "result", "session_id": "", "exit_code": 1, "text": "",
+          "error": f"Gateway does not support source {named_source!r}"})
+    raise SystemExit(0)
 
+extra_stderr = os.environ.get("TALVAN_FAKE_STDERR")
+if extra_stderr:
+    print(extra_stderr, file=sys.stderr, flush=True)
 
 emit({"type": "system", "subtype": "init", "model": "fake", "session_id": "s"})
+
+# A model the seat pinned that its provider will not serve: the turn ends with an error and the
+# ledger says the run failed, exactly as a throttled or out-of-credits provider does.
+fail_models = [m.strip() for m in (os.environ.get("TALVAN_FAKE_FAIL_MODELS") or "").split(",") if m.strip()]
+if asked_model and asked_model in fail_models:
+    fail_sleep = float(os.environ.get("TALVAN_FAKE_FAIL_SLEEP") or 0)
+    if fail_sleep:
+        time.sleep(fail_sleep)
+    why = os.environ.get("TALVAN_FAKE_FAIL_REASON") or "HTTP 429: rate limit reached"
+    ledger_failure = os.environ.get("TALVAN_FAKE_LEDGER_FAILURE") or why
+    write_ledger(failed=True, failure=ledger_failure)
+    emit({"type": "result", "session_id": "local-fake", "exit_code": 1, "text": "", "error": why})
+    raise SystemExit(1)
+
+# A model that goes quiet: it says it started and then says nothing, so the seat's own silence
+# limit is what stops it.
+stall_models = [m.strip() for m in (os.environ.get("TALVAN_FAKE_STALL_MODELS") or "").split(",") if m.strip()]
+if asked_model and asked_model in stall_models:
+    time.sleep(float(os.environ.get("TALVAN_FAKE_STALL_SLEEP") or 30))
+    raise SystemExit(0)
 
 # A test can make every turn wait for N turns to be running. A serial seat never
 # reaches the count before the timeout; a parallel one releases them together.
@@ -99,6 +166,7 @@ else:
 
 emit({"type": "result", "session_id": "local-fake", "exit_code": 0, "text": answer,
       "tokens": {"input": 1, "output": 1, "total": 2}, "duration_ms": 1})
+write_ledger()
 
 times_path = os.environ.get("TALVAN_FAKE_TIMES")
 if times_path:
