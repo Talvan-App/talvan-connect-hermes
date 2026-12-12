@@ -242,10 +242,18 @@ class Client:
         return data or {}
 
     def step(self, run: str, step: int, text: str = "", calls: Optional[list] = None,
-             note: Optional[str] = None) -> dict:
+             note: Optional[str] = None, usage: Optional[dict] = None,
+             route: Optional[dict] = None) -> dict:
         body: dict[str, Any] = {"step": int(step), "text": text or "", "calls": list(calls or [])}
         if note:
             body["note"] = note
+        # What this model turn cost on the seat's own key, and how it chose its model. Both are
+        # optional and read field by field, so a report of the wrong shape never costs the step
+        # its text and calls; an older server ignores them.
+        if usage:
+            body["usage"] = usage
+        if route:
+            body["route"] = route
         # A step runs Talvan's tools; give it room.
         _, data = self._post(f"/v1/ai-agent-runtime/runs/{urllib.parse.quote(run)}/steps", body, timeout=180)
         return data or {}

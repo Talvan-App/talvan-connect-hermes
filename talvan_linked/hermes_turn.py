@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from .config import Settings
@@ -53,13 +53,23 @@ Progress = Callable[[dict], None]
 
 class TurnError(RuntimeError):
     """The turn could not finish. ``partial`` is whatever it had produced when it stopped, so the
-    seat can post the reasoning and the work already done instead of throwing them away."""
+    seat can post the reasoning and the work already done instead of throwing them away.
+
+    ``kind`` says whose failure it was, which is what decides whether the seat moves to the next
+    model Talvan named: ``start`` (Hermes would not run at all), ``cancelled`` / ``ceiling`` /
+    ``stalled`` (the seat stopped it) and ``no_result`` / ``failed`` (the model or its provider
+    ended the turn). ``usage`` is the ledger Hermes wrote for the attempt, when it wrote one.
+    """
 
     def __init__(self, message: str, stderr: str = "", code: Optional[int] = None,
-                 partial: str = ""):
+                 partial: str = "", kind: str = "failed", minutes: int = 0,
+                 usage: Optional[dict] = None):
         self.stderr = stderr
         self.code = code
         self.partial = partial
+        self.kind = kind
+        self.minutes = minutes
+        self.usage = dict(usage or {})
         super().__init__(message)
 
 
@@ -72,6 +82,12 @@ class TurnResult:
     error: str = ""
     stderr: str = ""
     events: int = 0
+    # Hermes' ``--usage-file`` ledger for this turn: the model that actually served it, its
+    # tokens and its estimated cost. Empty when Hermes wrote none.
+    usage: dict = field(default_factory=dict)
+    # The model this turn was pinned to, when the order Talvan sent named one.
+    asked_model: str = ""
+    asked_provider: str = ""
 
 
 def _hermes_base() -> list[str]:
@@ -88,9 +104,20 @@ def _hermes_base() -> list[str]:
 
 
 def hermes_argv(settings: Settings, query_file: str = "<brief>",
-                extra: Optional[list[str]] = None, source: str = "") -> list[str]:
-    """The argv for one turn."""
+                extra: Optional[list[str]] = None, source: str = "",
+                model: Optional[str] = None, provider: Optional[str] = None,
+                usage_file: str = "") -> list[str]:
+    """The argv for one turn.
+
+    ``model`` and ``provider`` pin the model Talvan's order names for this job; left out, the
+    seat's own settings decide, exactly as before. ``usage_file`` is where Hermes writes the
+    ledger the step's cost is read from.
+    """
     argv = _hermes_base()
+    if usage_file:
+        # A top-level flag: `hermes chat` does not take it, and it is the only thing that writes
+        # the ledger. Before the subcommand, so the chat parser never sees it.
+        argv += ["--usage-file", usage_file]
     args = [
         "chat",
         "--query-file", query_file,
@@ -103,10 +130,12 @@ def hermes_argv(settings: Settings, query_file: str = "<brief>",
         # the source is resolved by `run_turn`, not hardcoded.
         "--source", (source or getattr(settings, "session_source", "") or DEFAULT_SOURCE),
     ]
-    if settings.model:
-        args += ["-m", settings.model]
-    if settings.provider:
-        args += ["--provider", settings.provider]
+    chosen_model = settings.model if model is None else model
+    chosen_provider = settings.provider if provider is None else provider
+    if chosen_model:
+        args += ["-m", chosen_model]
+    if chosen_provider:
+        args += ["--provider", chosen_provider]
     if settings.toolsets:
         args += ["-t", settings.toolsets]
     if settings.cwd:
@@ -114,6 +143,21 @@ def hermes_argv(settings: Settings, query_file: str = "<brief>",
     if extra:
         args += list(extra)
     return argv + args
+
+
+def _read_ledger(path: str) -> dict:
+    """Hermes' ``--usage-file`` report, or ``{}`` when it wrote none.
+
+    A turn that never reached the ledger is not a seat error: Hermes writes it best-effort and
+    only for a run that settled, so a missing or half-written file simply reports nothing.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
 
 
 def rename_session(session_id: str, title: str, timeout: float = 20.0) -> bool:
@@ -140,14 +184,20 @@ def rename_session(session_id: str, title: str, timeout: float = 20.0) -> bool:
 def run_turn(prompt: str, settings: Settings, cancel: Optional[threading.Event] = None,
              timeout: Optional[float] = None, idle: Optional[float] = None,
              first_event: Optional[float] = None,
-             progress: Optional[Progress] = None) -> TurnResult:
-    """Run one turn, negotiating the session source when the gateway refuses the configured one."""
+             progress: Optional[Progress] = None,
+             model: Optional[str] = None, provider: Optional[str] = None) -> TurnResult:
+    """Run one turn, negotiating the session source when the gateway refuses the configured one.
+
+    ``model`` and ``provider`` pin the model for this turn (the order Talvan sent); left out, the
+    seat's own settings decide.
+    """
     wanted = (str(getattr(settings, "session_source", "") or "").strip() or DEFAULT_SOURCE)
     last: Optional[TurnError] = None
     for source in [wanted, *[s for s in SOURCE_FALLBACKS if s != wanted]]:
         try:
             return _run_once(prompt, settings, source, cancel=cancel, timeout=timeout, idle=idle,
-                             first_event=first_event, progress=progress)
+                             first_event=first_event, progress=progress, model=model,
+                             provider=provider)
         except TurnError as exc:
             if "does not support source" not in str(exc):
                 raise
@@ -161,7 +211,8 @@ def run_turn(prompt: str, settings: Settings, cancel: Optional[threading.Event] 
 def _run_once(prompt: str, settings: Settings, source: str,
               cancel: Optional[threading.Event] = None, timeout: Optional[float] = None,
               idle: Optional[float] = None, first_event: Optional[float] = None,
-              progress: Optional[Progress] = None) -> TurnResult:
+              progress: Optional[Progress] = None,
+              model: Optional[str] = None, provider: Optional[str] = None) -> TurnResult:
     """Run one turn. Raises TurnError when the turn produced no final message.
 
     The turn stops on silence, not on its length: ``idle`` seconds with no stream event once one
@@ -181,7 +232,12 @@ def _run_once(prompt: str, settings: Settings, source: str,
     fd, brief_path = tempfile.mkstemp(prefix="talvan-brief-", suffix=".md")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(prompt)
-    argv = hermes_argv(settings, query_file=brief_path, source=source)
+    # The ledger this turn's model and cost are read from. Hermes overwrites it when the run
+    # settles, and a turn that never settles leaves it empty, which reports nothing.
+    usage_fd, usage_path = tempfile.mkstemp(prefix="talvan-usage-", suffix=".json")
+    os.close(usage_fd)
+    argv = hermes_argv(settings, query_file=brief_path, source=source, model=model,
+                       provider=provider, usage_file=usage_path)
 
     env = dict(os.environ)
     env["HERMES_HOME"] = env.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
@@ -201,8 +257,12 @@ def _run_once(prompt: str, settings: Settings, source: str,
             env=env,
         )
     except OSError as exc:
-        os.unlink(brief_path)
-        raise TurnError(f"could not start the Hermes turn ({argv[0]}): {exc}") from None
+        for path in (brief_path, usage_path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise TurnError(f"could not start the Hermes turn ({argv[0]}): {exc}", kind="start") from None
 
     stderr_lines: list[str] = []
 
@@ -232,6 +292,8 @@ def _run_once(prompt: str, settings: Settings, source: str,
     calls = 0
     files: set[str] = set()
     stopped = ""
+    stop_kind = ""
+    stop_minutes = 0
     result_at: Optional[float] = None
     last_event = started
     seen_event = False
@@ -297,15 +359,21 @@ def _run_once(prompt: str, settings: Settings, source: str,
         while True:
             if cancel is not None and cancel.is_set():
                 stopped = "the Hermes turn was cancelled"
+                stop_kind = "cancelled"
                 break
             now = time.time()
             if now - started > ceiling:
                 stopped = f"the Hermes turn was stopped at its {int(ceiling)}s ceiling"
+                stop_kind = "ceiling"
                 break
             if now - last_event > (quiet_for if seen_event else quiet_start):
                 quiet = int(quiet_for if seen_event else quiet_start)
                 stopped = (f"the Hermes turn sent nothing for {quiet}s" if seen_event
                            else f"the Hermes turn sent nothing for {quiet}s while starting")
+                # A model that goes quiet is a model that failed: the seat moves on to the next
+                # one Talvan named, and says on the step how long it waited.
+                stop_kind = "stalled"
+                stop_minutes = max(1, round(quiet / 60))
                 break
             if result is not None and result_at and time.time() - result_at > _RESULT_GRACE_S:
                 break  # the answer arrived; a lingering client is not worth waiting for
@@ -334,22 +402,33 @@ def _run_once(prompt: str, settings: Settings, source: str,
                 proc.wait(timeout=5)
         drainer.join(timeout=2)
         ticker.join(timeout=1)
-        try:
-            os.unlink(brief_path)
-        except OSError:
-            pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        ledger = _read_ledger(usage_path)
+        for path in (brief_path, usage_path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
     stderr = "\n".join(stderr_lines[-40:])
     if stopped:
         partial = str((result or {}).get("text") or "".join(text_parts) or "").strip()
-        raise TurnError(stopped, stderr=stderr, code=proc.returncode, partial=partial)
+        raise TurnError(stopped, stderr=stderr, code=proc.returncode, partial=partial,
+                        kind=stop_kind or "stopped", minutes=stop_minutes, usage=ledger)
     if result is None:
         raise TurnError("the Hermes turn ended without a final message", stderr=stderr,
-                        code=proc.returncode, partial="".join(text_parts).strip())
+                        code=proc.returncode, partial="".join(text_parts).strip(),
+                        kind="no_result", usage=ledger)
     text = str(result.get("text") or "".join(text_parts) or "").strip()
     if result.get("error") and not text:
         raise TurnError(f"the Hermes turn failed: {result['error']}", stderr=stderr,
-                        code=result.get("exit_code") or proc.returncode)
+                        code=result.get("exit_code") or proc.returncode, kind="failed",
+                        usage=ledger)
     return TurnResult(
         text=text,
         session_id=str(result.get("session_id") or ""),
@@ -358,4 +437,7 @@ def _run_once(prompt: str, settings: Settings, source: str,
         error=str(result.get("error") or ""),
         stderr=stderr,
         events=events,
+        usage=ledger,
+        asked_model=str(model or settings.model or ""),
+        asked_provider=str(provider if provider is not None else settings.provider or ""),
     )

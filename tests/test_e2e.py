@@ -253,6 +253,157 @@ class SourceNegotiation(SeatCase):
         self.assertIn("===SOURCE cli===", briefs, "then the fallback ran the turn")
 
 
+class TheOrderTalvanSends(SeatCase):
+    """The seat runs the models Talvan names, in the order it names them, and says what it cost."""
+
+    MODELS = [
+        {"label": "DeepSeek Flash", "provider": "deepseek", "model": "deepseek-flash",
+         "tier": "low", "cost": 1},
+        {"label": "Opus", "provider": "anthropic", "model": "claude-opus",
+         "tier": "strong", "cost": 3},
+    ]
+
+    def setUp(self):
+        super().setUp()
+        os.environ["TALVAN_FAKE_MODELS"] = str(self.home / "models.log")
+
+    def tried(self) -> list[str]:
+        try:
+            return [line for line in (self.home / "models.log").read_text().splitlines() if line]
+        except OSError:
+            return []
+
+    def routes(self, order, why=None, job="routine"):
+        return {"plan": "balanced", "job": job, "plan_strong": True, "order": order,
+                "why": why, "limit_reached": False}
+
+    def test_a_save_money_job_runs_the_low_cost_model_and_the_step_shows_its_cost(self):
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash"]))
+        self.answers("Fixed on fix/eng-412.")
+
+        self.seat().run_forever(once=True)
+
+        self.assertEqual(self.tried(), ["deepseek-flash"])
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["usage"]["model"], "deepseek-flash")
+        self.assertEqual(step["usage"]["cost_usd"], 0.02)
+        self.assertEqual(step["usage"]["input_tokens"], 120)
+        self.assertEqual(step["usage"]["output_tokens"], 40)
+        self.assertIsNone(step["route"], "the first model in the order answered: nothing moved")
+
+    def test_a_planning_job_runs_the_strong_model_while_the_switch_is_on(self):
+        self.mock.queue_session("Plan the migration", models=self.MODELS,
+                                routes=self.routes(["Opus", "DeepSeek Flash"], why="planning",
+                                                   job="planning"))
+        self.answers("Here is the plan.")
+
+        self.seat().run_forever(once=True)
+
+        self.assertEqual(self.tried(), ["claude-opus"])
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["usage"]["model"], "claude-opus")
+        self.assertEqual(step["route"], {"to": "Opus", "why": "planning"})
+
+    def test_a_model_that_fails_moves_to_the_next_one_and_the_step_says_why(self):
+        os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash"
+        os.environ["TALVAN_FAKE_FAIL_REASON"] = "HTTP 429: rate limit reached"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash", "Opus"]))
+        self.answers("Fixed on the strong model.")
+
+        self.seat().run_forever(once=True)
+
+        self.assertEqual(self.tried(), ["deepseek-flash", "claude-opus"])
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["usage"]["model"], "claude-opus")
+        self.assertEqual(step["route"], {"from": "DeepSeek Flash", "to": "Opus",
+                                         "reason": "unavailable", "why": "failures", "failed": 1})
+
+    def test_a_model_that_goes_quiet_is_left_for_the_next_one(self):
+        os.environ["TALVAN_FAKE_STALL_MODELS"] = "deepseek-flash"
+        os.environ["TALVAN_FAKE_STALL_SLEEP"] = "20"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash", "Opus"]))
+        self.answers("Answered after the quiet one was left.")
+
+        self.seat(turn_first_event_seconds=1, turn_idle_seconds=1).run_forever(once=True)
+
+        self.assertEqual(self.tried(), ["deepseek-flash", "claude-opus"])
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["usage"]["model"], "claude-opus")
+        self.assertEqual(step["route"]["from"], "DeepSeek Flash")
+        self.assertEqual(step["route"]["reason"], "stalled")
+        self.assertEqual(step["route"]["minutes"], 1)
+
+    def test_when_every_model_fails_the_run_says_which_ones_and_why(self):
+        os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash,claude-opus"
+        os.environ["TALVAN_FAKE_FAIL_REASON"] = "HTTP 401: invalid api key"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash", "Opus"]))
+        self.answers("never arrives")
+
+        self.seat().run_forever(once=True)
+
+        self.assertEqual(self.tried(), ["deepseek-flash", "claude-opus"])
+        self.assertEqual(self.mock.step_bodies(), [], "nothing was produced to post")
+        error = self.mock.ended_bodies[-1].get("error") or ""
+        self.assertIn("DeepSeek Flash stopped (refused the job).", error)
+        self.assertIn("Opus stopped (refused the job).", error)
+
+    def test_a_hermes_backup_chain_moving_the_model_is_said_not_hidden(self):
+        os.environ["TALVAN_FAKE_SERVE_AS"] = "claude-opus"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash"]))
+        self.answers("Fixed.")
+
+        self.seat().run_forever(once=True)
+
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["usage"]["model"], "claude-opus", "the page shows what really ran")
+        self.assertEqual(step["route"]["from"], "DeepSeek Flash")
+        self.assertEqual(step["route"]["to"], "Opus")
+
+    def test_a_hermes_backup_chain_moving_to_an_unlisted_model_is_reported(self):
+        os.environ["TALVAN_FAKE_SERVE_AS"] = "gpt-5-mini"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash"]))
+        self.answers("Fixed.")
+
+        self.seat().run_forever(once=True)
+
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["usage"]["model"], "gpt-5-mini")
+        self.assertEqual(step["route"]["from"], "DeepSeek Flash")
+        self.assertEqual(step["route"]["to"], "gpt-5-mini")
+
+    def test_a_second_model_giving_empty_answers_does_not_rethrow_the_first_error(self):
+        os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash"
+        os.environ["TALVAN_FAKE_FAIL_REASON"] = "HTTP 429: rate limit reached"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash", "Opus"]))
+        self.answers("", "", "", "")
+
+        self.seat().run_forever(once=True)
+
+        self.assertEqual(self.tried(), ["deepseek-flash", "claude-opus", "claude-opus", "claude-opus"])
+        step = self.mock.step_bodies()[0]
+        self.assertIn("empty message", step["text"])
+        self.assertEqual(step["usage"]["model"], "claude-opus")
+        self.assertNotIn("to", step["route"])
+
+    def test_a_server_that_sends_no_order_leaves_the_seat_on_its_own_model(self):
+        self.mock.queue_session("Fix the failing import in ENG-412")
+        self.answers("Fixed.")
+
+        self.seat(model="seat-model", provider="seat-provider").run_forever(once=True)
+
+        self.assertEqual(self.tried(), ["seat-model"])
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["usage"]["model"], "seat-model", "its cost is still reported")
+        self.assertIsNone(step["route"])
+
+
 class RefusedToken(SeatCase):
     def test_a_refused_token_parks_the_seat(self):
         seat = self.seat()

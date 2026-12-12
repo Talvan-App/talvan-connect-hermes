@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -39,6 +40,7 @@ from typing import Any, Optional
 
 from . import prompt as prompt_mod
 from . import release as release_mod
+from . import thinking
 from .config import PLUGIN_ID, Settings, load_settings
 from .hermes_turn import TurnError, rename_session, run_turn
 from .protocol import Client, Paused, Refused, RunClosed, TalvanError, Transient
@@ -59,6 +61,41 @@ UNREADABLE_BLOCK_TEXT = (
     "I tried to ask Talvan to act, but the block holding those calls could not be read twice in "
     "a row, so nothing was sent. The work itself stands; ask again and I'll retry the ask."
 )
+
+
+@dataclass
+class Turn:
+    """One turn's answer, and what the seat says about how it ran."""
+
+    answer: prompt_mod.Answer
+    report: thinking.StepReport = field(default_factory=thinking.StepReport)
+
+
+class OrderExhausted(TurnError):
+    """Every model Talvan named failed. The run ends with the last one's error, prefixed by every
+    model that was left and why, and ``report`` is what the seat says about the step that posts
+    the work it had done."""
+
+    def __init__(self, exc: TurnError, report: thinking.StepReport,
+                 switches: Optional[list] = None):
+        left = " ".join(switch.line() for switch in (switches or []))
+        super().__init__(f"{left} {exc}".strip() if left else str(exc), stderr=exc.stderr,
+                         code=exc.code, partial=exc.partial, kind=exc.kind, minutes=exc.minutes,
+                         usage=exc.usage)
+        self.report = report
+
+
+def _model_reason(exc: TurnError) -> str:
+    """Why a model was left, as one of Talvan's codes.
+
+    Empty when the seat stopped the turn itself (a cancel, the ceiling) or Hermes would not
+    start: there is no model to blame, so the run ends saying why instead of moving on.
+    """
+    if exc.kind == "stalled":
+        return "stalled"
+    if exc.kind in ("no_result", "failed"):
+        return thinking.reason_for(f"{exc} {exc.stderr}")
+    return ""
 
 
 
@@ -735,60 +772,121 @@ class Seat:
     # -- one turn ----------------------------------------------------------
     def think(self, run: str, ctx: dict, steers: Optional[list] = None,
               results: Optional[list] = None, step_no: int = 0,
-              heartbeat: Optional["Heartbeat"] = None) -> prompt_mod.Answer:
-        nudge = ""
+              heartbeat: Optional["Heartbeat"] = None) -> Turn:
+        """One turn of work, on the model Talvan's order names for this job.
+
+        The order is tried first to last. A model that fails (its provider ended the turn, or it
+        went quiet) is left for the next one, and the step says which model was left and why. A
+        turn whose answer cannot be read is asked again on the same model, three times, before the
+        seat gives up on it and moves on. With no order from Talvan there is one model, the
+        seat's own, and every failure ends the run exactly as it did before.
+        """
+        order = thinking.order_of(ctx)
         title = str((ctx.get("session") or {}).get("title") or "Talvan session").strip()
         pending = list_pending()
+        switches: list[thinking.Switch] = []
         problem = "empty"
-        for attempt in range(3):
-            brief = prompt_mod.build_prompt(ctx, steers=steers, nudge=nudge, results=results,
-                                            pending=pending,
-                                            owner_label=self.settings.owner_label)
-            log.debug("turn brief for %s:\n%s", run, brief[:4000])
-            turn = run_turn(brief, self._turn_settings(ctx),
-                            cancel=heartbeat.cancel_event if heartbeat else None,
-                            progress=heartbeat.set_progress if heartbeat else None)
-            self.status.bump("turns")
-            log.info("turn for %s: %d chars, %d ms, session %s", run, len(turn.text),
-                     turn.duration_ms, turn.session_id or "?")
-            record("turn.finished", run=run, step=step_no, session=turn.session_id,
-                   chars=len(turn.text), duration_ms=turn.duration_ms, events=turn.events)
-            # The turn is a real Hermes session; name it so it reads as part of one Talvan thread
-            # in the owner's session list instead of an untitled one-off.
-            if turn.session_id:
-                rename_session(turn.session_id, f"Talvan · {title} · step {step_no}")
-            try:
-                answer = prompt_mod.parse_answer(turn.text)
-            except prompt_mod.AnswerError as exc:
-                problem = "block"
-                log.warning("the turn's Talvan block was unusable (%s); asking once more", exc)
-                record("turn.unreadable_block", run=run, step=step_no, error=str(exc))
-                nudge = (f"Your Talvan block could not be read: {exc}. If you still need Talvan to "
-                         "act, end with exactly one ```talvan fenced block holding "
-                         '{"calls": [...]} and nothing after it. If you do not, answer normally '
-                         "with no block.")
-                continue
-            if answer.text.strip() or answer.calls:
-                return answer
-            # A turn that ends with an empty message posts an empty step, and Talvan shows the
-            # person "The model gave no answer" with the run failed: the seat looks broken and
-            # nobody learns why. The commonest cause is a restart that killed the turn in flight
-            # (the gateway is its own process), so one more turn usually recovers the work.
-            problem = "empty"
-            log.warning("turn for %s ended with no answer (%d chars, %d events, %.0fs, exit %s%s); "
-                        "asking once more", run, len(turn.text), turn.events,
-                        turn.duration_ms / 1000.0, turn.exit_code,
-                        f", {turn.error}" if turn.error else "")
-            record("turn.empty", run=run, step=step_no, duration_ms=turn.duration_ms,
-                   events=turn.events, exit_code=turn.exit_code, error=turn.error)
-            nudge = ("Your previous turn ended with an empty message: you said nothing and asked "
-                     "Talvan for nothing. Say now, in plain prose, what you did and where the work "
-                     "stands. If Talvan has to act, end with the one fenced ```talvan block.")
+        last_error: Optional[TurnError] = None
+        last_ledger: dict = {}
+        last_asked: Optional[thinking.Model] = None
+        candidates: list[Optional[thinking.Model]] = list(order) if order else [None]
+        for idx, asked in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            nudge = ""
+            last_error = None
+            last_asked = asked
+            for _ in range(3):
+                brief = prompt_mod.build_prompt(ctx, steers=steers, nudge=nudge, results=results,
+                                                pending=pending,
+                                                owner_label=self.settings.owner_label)
+                log.debug("turn brief for %s:\n%s", run, brief[:4000])
+                try:
+                    turn = run_turn(brief, self._turn_settings(ctx),
+                                    cancel=heartbeat.cancel_event if heartbeat else None,
+                                    progress=heartbeat.set_progress if heartbeat else None,
+                                    model=asked.model if asked else None,
+                                    provider=asked.provider if asked else None)
+                except TurnError as exc:
+                    reason = _model_reason(exc)
+                    if not reason or not order or asked is None:
+                        # The seat stopped this turn, Hermes would not start, or there is no next
+                        # model to move to: the run ends saying why, as it always has.
+                        raise
+                    switches.append(thinking.Switch(left=asked, reason=reason,
+                                                    minutes=exc.minutes))
+                    log.warning("run %s: %s failed (%s); %s", run, asked.name, reason,
+                                "moving to the next model in the order" if has_next
+                                else "no other model in the order")
+                    record("model.left", run=run, step=step_no, model=asked.model,
+                           provider=asked.provider, reason=reason, minutes=exc.minutes,
+                           cost_usd=(exc.usage or {}).get("estimated_cost_usd"),
+                           error=str(exc)[:300])
+                    last_error = exc
+                    break
+                self.status.bump("turns")
+                last_ledger = turn.usage or {}
+                log.info("turn for %s: %d chars, %d ms, session %s%s", run, len(turn.text),
+                         turn.duration_ms, turn.session_id or "?",
+                         f", on {asked.name}" if asked else "")
+                record("turn.finished", run=run, step=step_no, session=turn.session_id,
+                       chars=len(turn.text), duration_ms=turn.duration_ms, events=turn.events,
+                       model=turn.usage.get("model") or turn.asked_model,
+                       cost_usd=turn.usage.get("estimated_cost_usd"))
+                # The turn is a real Hermes session; name it so it reads as part of one Talvan thread
+                # in the owner's session list instead of an untitled one-off.
+                if turn.session_id:
+                    rename_session(turn.session_id, f"Talvan · {title} · step {step_no}")
+                try:
+                    answer = prompt_mod.parse_answer(turn.text)
+                except prompt_mod.AnswerError as exc:
+                    problem = "block"
+                    log.warning("the turn's Talvan block was unusable (%s); asking once more", exc)
+                    record("turn.unreadable_block", run=run, step=step_no, error=str(exc))
+                    nudge = (f"Your Talvan block could not be read: {exc}. If you still need Talvan to "
+                             "act, end with exactly one ```talvan fenced block holding "
+                             '{"calls": [...]} and nothing after it. If you do not, answer normally '
+                             "with no block.")
+                    continue
+                if answer.text.strip() or answer.calls:
+                    return Turn(answer, thinking.report(
+                        ctx=ctx, ledger=turn.usage, asked=asked,
+                        latency_ms=turn.duration_ms, switches=switches))
+                # A turn that ends with an empty message posts an empty step, and Talvan shows the
+                # person "The model gave no answer" with the run failed: the seat looks broken and
+                # nobody learns why. The commonest cause is a restart that killed the turn in flight
+                # (the gateway is its own process), so one more turn usually recovers the work.
+                problem = "empty"
+                log.warning("turn for %s ended with no answer (%d chars, %d events, %.0fs, exit %s%s); "
+                            "asking once more", run, len(turn.text), turn.events,
+                            turn.duration_ms / 1000.0, turn.exit_code,
+                            f", {turn.error}" if turn.error else "")
+                record("turn.empty", run=run, step=step_no, duration_ms=turn.duration_ms,
+                       events=turn.events, exit_code=turn.exit_code, error=turn.error)
+                nudge = ("Your previous turn ended with an empty message: you said nothing and asked "
+                         "Talvan for nothing. Say now, in plain prose, what you did and where the work "
+                         "stands. If Talvan has to act, end with the one fenced ```talvan block.")
+            else:
+                # Three turns on this model and nothing a person could read: with an order to try,
+                # the next model may still answer, so say why this one was left and move on.
+                if not order or asked is None:
+                    continue
+                switches.append(thinking.Switch(left=asked, reason="error"))
+                log.warning("run %s: %s gave no usable answer three times; %s", run, asked.name,
+                            "moving to the next model in the order" if has_next
+                            else "no other model in the order")
+                record("model.left", run=run, step=step_no, model=asked.model,
+                       provider=asked.provider, reason="error", problem=problem)
+        if last_error is not None:
+            raise OrderExhausted(last_error, thinking.report(
+                ctx=ctx, ledger=last_error.usage, asked=last_asked, switches=switches,
+                to_name=""), switches)
         log.error("run %s: no answer after 3 turns (last problem: %s); posting the reason",
                   run, problem)
         record("turn.gave_up", run=run, step=step_no, problem=problem)
-        return prompt_mod.Answer(
-            text=(EMPTY_ANSWER_TEXT if problem == "empty" else UNREADABLE_BLOCK_TEXT), calls=[])
+        return Turn(prompt_mod.Answer(
+            text=(EMPTY_ANSWER_TEXT if problem == "empty" else UNREADABLE_BLOCK_TEXT), calls=[]),
+            thinking.report(ctx=ctx, ledger=last_ledger, asked=last_asked, switches=switches,
+                            to_name="" if switches else None))
 
     def _turn_settings(self, ctx: dict) -> Settings:
         """The settings one turn runs with.
@@ -883,13 +981,20 @@ class Seat:
             calls=[])
 
     # -- one run -----------------------------------------------------------
-    def _fail_turn(self, run: str, exc: TurnError, session: dict) -> None:
+    def _fail_turn(self, run: str, exc: TurnError, session: dict,
+                   report: Optional[thinking.StepReport] = None,
+                   ctx: Optional[dict] = None) -> None:
         """A turn that could not finish: post what it produced, then say why it stopped.
 
         The answer, the reasoning and the list of changes are the expensive part; the issue's
         failure was that a stopped turn threw all of it away. A partial answer goes as the next
-        step, and `/end {error}` fails the session naming the reason, so nothing is silent.
+        step, and `/end {error}` fails the session naming the reason, so nothing is silent. What
+        the turn cost and which models were left go on that same step: the model ran and was paid
+        for, so the month's spend counts it.
         """
+        if report is None and exc.usage:
+            report = thinking.StepReport(
+                usage=thinking.usage_report(exc.usage, thinking.models_of(ctx)))
         text = (exc.partial or "").strip()
         if text:
             step_no = int(session.get("steps") or 0) + 1
@@ -898,7 +1003,11 @@ class Seat:
             body = (f"{text}\n\n**Stopped before finishing:** {exc}. Above is the work it had "
                     "done; ask again to continue.")
             try:
-                out = self.client.step(run, step_no, body, [])  # type: ignore[union-attr]
+                out = self.client.step(  # type: ignore[union-attr]
+                    run, step_no, body, [],
+                    usage=report.usage if report else None,
+                    route=report.route if report else None,
+                    note=report.note if report else None)
                 self.status.bump("steps")
                 self.status.update_run(run, last_step_at=now_iso(),
                                        session_state=out.get("state") or "working")
@@ -979,20 +1088,28 @@ class Seat:
                     log.warning("run %s asked for %d steps in one wake; leaving the rest", run, steps)
                     break
                 try:
-                    answer = self.think(run, ctx, steers=hb.take_steers(), results=results,
-                                        step_no=steps, heartbeat=hb)
+                    turn = self.think(run, ctx, steers=hb.take_steers(), results=results,
+                                      step_no=steps, heartbeat=hb)
                 except TurnError as exc:
                     if hb.cancel_event.is_set():
                         log.info("run %s: the turn was stopped (%s)", run, hb.cancel_reason)
                         return
                     log.error("run %s: %s", run, exc)
-                    self._fail_turn(run, exc, session)
+                    self._fail_turn(run, exc, session, report=getattr(exc, "report", None),
+                                    ctx=ctx)
                     return
+                answer = turn.answer
                 step_no = int(session.get("steps") or 0) + 1
                 answer = self.gate_release(run, ctx, session, answer, step_no)
                 log.info("posting step %d for %s (%d call(s))", step_no, run, len(answer.calls))
-                answer_out = self.client.step(run, step_no, answer.text, answer.calls)
+                answer_out = self.client.step(run, step_no, answer.text, answer.calls,
+                                              usage=turn.report.usage or None,
+                                              route=turn.report.route or None,
+                                              note=turn.report.note or None)
                 record("step.posted", run=run, step=step_no, chars=len(answer.text),
+                       model=turn.report.usage.get("model"),
+                       cost_usd=turn.report.usage.get("cost_usd"),
+                       route=turn.report.route or None,
                        calls=[{"name": c.get("name"), "why": c.get("why")} for c in answer.calls])
                 record("step.answered", run=run, step=step_no, state=answer_out.get("state"),
                        done=answer_out.get("done"), left=answer_out.get("left"),
