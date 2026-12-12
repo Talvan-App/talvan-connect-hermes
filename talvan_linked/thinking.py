@@ -341,10 +341,27 @@ def usage_report(ledger: Any, models: list[Model], asked: Optional[Model] = None
     return out
 
 
-def _has_tokens(item: dict) -> bool:
-    """Whether an attempt actually consumed or produced tokens on a model."""
-    return ((_int(item.get("input_tokens")) or 0) > 0
-            or (_int(item.get("output_tokens")) or 0) > 0)
+def unknown_usage(latency_ms: Any = 0) -> dict:
+    """Marker for an attempt that ran a model and left no cost record.
+
+    Hermes writes ``--usage-file`` only when a run settles, so a model stopped on a
+    stall, time limit, cancel, or crash leaves no ledger. Adding this marker to the
+    step's attempt list tells ``sum_usage`` to omit ``cost_usd`` rather than showing
+    only another attempt's spend as the full total; ``sum_usage`` strips the marker
+    so it never goes on the wire.
+    """
+    out: dict[str, Any] = {"cost_unknown": True}
+    latency = _int(latency_ms)
+    if latency:
+        out["latency_ms"] = latency
+    return out
+
+
+def _zero_tokens(item: dict) -> bool:
+    """Whether an attempt explicitly recorded zero tokens consumed (settled with no spend)."""
+    inp = _int(item.get("input_tokens"))
+    out = _int(item.get("output_tokens"))
+    return (inp is not None or out is not None) and (inp or 0) == 0 and (out or 0) == 0
 
 
 def sum_usage(usages: list[dict]) -> dict:
@@ -353,8 +370,9 @@ def sum_usage(usages: list[dict]) -> dict:
     A step that tried a failing model before switching, or retried an empty or
     unreadable turn, spent tokens and money on every attempt, not only the last
     one. ``model`` stays the model that settled (the last named one). If any
-    attempt has tokens without a usable cost, ``cost_usd`` is omitted so the
-    step reads unknown rather than under-reporting spend.
+    attempt has ``cost_unknown`` set, or lacks a usable cost without explicitly
+    recording zero tokens, ``cost_usd`` is omitted so the step reads unknown
+    rather than under-reporting spend.
     """
     items = [u for u in usages if isinstance(u, dict) and u]
     if not items:
@@ -375,10 +393,13 @@ def sum_usage(usages: list[dict]) -> dict:
     costs: list[float] = []
     unpriced = False
     for item in items:
+        if item.get("cost_unknown"):
+            unpriced = True
+            continue
         cost = _money(item.get("cost_usd"))
         if cost is not None:
             costs.append(cost)
-        elif _has_tokens(item):
+        elif not _zero_tokens(item):
             unpriced = True
     if costs and not unpriced:
         # Keep decimal notation within Talvan's 12-decimal numeric check (avoid float drift

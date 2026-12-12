@@ -813,13 +813,19 @@ class Seat:
             if not switches and not attempts and (not cur_work or asked_model is None):
                 return exc
             partial = exc.partial or last_partial
+            prior = list(attempts)
+            if ran_model and not thinking.usage_report(exc.usage, models,
+                                                       asked_model if cur_work else None):
+                # A model ran and was stopped (time limit, cancel, stall) before Hermes settled
+                # and wrote its ledger: mark its cost unknown so earlier spend is not shown as total.
+                prior.append(thinking.unknown_usage())
             report = thinking.report(
                 ctx=ctx,
                 ledger=exc.usage if cur_work else {},
                 asked=asked_model if cur_work else None,
                 switches=switches,
                 to_name=(None if cur_work else ""),
-                prior_usage=attempts or None,
+                prior_usage=prior or None,
             )
             wrapped = OrderExhausted(exc, report, switches)
             if partial and not wrapped.partial:
@@ -857,11 +863,10 @@ class Seat:
                         # The seat stopped this turn, Hermes would not start, or there is no next
                         # model to move to: the run ends saying why, keeping any switches or
                         # earlier attempt usage already spent on this step.
-                        raise _stop_error(exc, asked, ran_model=True) from None
-                    if exc.usage:
-                        attempt_usage = thinking.usage_report(exc.usage, models, asked)
-                        if attempt_usage:
-                            attempts.append(attempt_usage)
+                        raise _stop_error(exc, asked, ran_model=(exc.kind != "start")) from None
+                    attempt_usage = (thinking.usage_report(exc.usage, models, asked)
+                                     if exc.usage else {})
+                    attempts.append(attempt_usage or thinking.unknown_usage())
                     switches.append(thinking.Switch(left=asked, reason=reason,
                                                     minutes=exc.minutes))
                     log.warning("run %s: %s failed (%s); %s", run, asked.name, reason,
@@ -889,9 +894,9 @@ class Seat:
                     answer = prompt_mod.parse_answer(turn.text)
                 except prompt_mod.AnswerError as exc:
                     problem = "block"
-                    attempt_usage = thinking.usage_report(turn.usage, models, asked, turn.duration_ms)
-                    if attempt_usage:
-                        attempts.append(attempt_usage)
+                    attempt_usage = (thinking.usage_report(turn.usage, models, asked, turn.duration_ms)
+                                     if turn.usage else {})
+                    attempts.append(attempt_usage or thinking.unknown_usage(turn.duration_ms))
                     log.warning("the turn's Talvan block was unusable (%s); asking once more", exc)
                     record("turn.unreadable_block", run=run, step=step_no, error=str(exc))
                     nudge = (f"Your Talvan block could not be read: {exc}. If you still need Talvan to "
@@ -900,18 +905,21 @@ class Seat:
                              "with no block.")
                     continue
                 if answer.text.strip() or answer.calls:
+                    prior = list(attempts)
+                    if not thinking.usage_report(turn.usage, models, asked, turn.duration_ms):
+                        prior.append(thinking.unknown_usage())
                     return Turn(answer, thinking.report(
                         ctx=ctx, ledger=turn.usage, asked=asked,
                         latency_ms=turn.duration_ms, switches=switches,
-                        prior_usage=attempts))
+                        prior_usage=prior or None))
                 # A turn that ends with an empty message posts an empty step, and Talvan shows the
                 # person "The model gave no answer" with the run failed: the seat looks broken and
                 # nobody learns why. The commonest cause is a restart that killed the turn in flight
                 # (the gateway is its own process), so one more turn usually recovers the work.
                 problem = "empty"
-                attempt_usage = thinking.usage_report(turn.usage, models, asked, turn.duration_ms)
-                if attempt_usage:
-                    attempts.append(attempt_usage)
+                attempt_usage = (thinking.usage_report(turn.usage, models, asked, turn.duration_ms)
+                                 if turn.usage else {})
+                attempts.append(attempt_usage or thinking.unknown_usage(turn.duration_ms))
                 log.warning("turn for %s ended with no answer (%d chars, %d events, %.0fs, exit %s%s); "
                             "asking once more", run, len(turn.text), turn.events,
                             turn.duration_ms / 1000.0, turn.exit_code,

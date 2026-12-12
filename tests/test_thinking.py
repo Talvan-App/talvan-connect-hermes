@@ -316,6 +316,55 @@ class TheUsageReport(unittest.TestCase):
         self.assertEqual(report.usage["input_tokens"], 2400)
         self.assertEqual(report.usage["output_tokens"], 600)
 
+    def test_sum_usage_omits_cost_when_an_attempt_left_no_record(self):
+        models = thinking.models_of(ctx())
+        u_low = thinking.usage_report(ledger(model="deepseek-flash", cost=0.02), models, None, 100)
+        u_strong = thinking.usage_report(ledger(model="claude-opus", cost=0.02), models, None, 200)
+        unknown = thinking.unknown_usage()
+
+        # Unknown attempt first (e.g. model 1 stalled), priced attempt second.
+        after_stall = thinking.sum_usage([unknown, u_strong])
+        self.assertNotIn("cost_usd", after_stall)
+        self.assertNotIn("cost_unknown", after_stall)
+        self.assertEqual(after_stall["model"], "claude-opus")
+        self.assertEqual(after_stall["input_tokens"], 1200)
+        self.assertEqual(after_stall["output_tokens"], 300)
+
+        # Priced attempt first, unknown attempt second (e.g. model 2 hit ceiling).
+        after_ceiling = thinking.sum_usage([u_low, unknown])
+        self.assertNotIn("cost_usd", after_ceiling)
+        self.assertNotIn("cost_unknown", after_ceiling)
+        self.assertEqual(after_ceiling["model"], "deepseek-flash")
+        self.assertEqual(after_ceiling["input_tokens"], 1200)
+
+        # An unknown marker alone never produces a phantom usage record or leaks its flag.
+        self.assertEqual(thinking.sum_usage([unknown]), {})
+
+        # Latency from an unrecorded retry is still summed while cost stays omitted.
+        with_latency = thinking.sum_usage([thinking.unknown_usage(250), u_low])
+        self.assertNotIn("cost_usd", with_latency)
+        self.assertNotIn("cost_unknown", with_latency)
+        self.assertEqual(with_latency["latency_ms"], 350)
+
+        # A bare model record without cost or zero-token confirmation also keeps cost unknown.
+        bare_model = thinking.sum_usage([{"model": "claude-opus"}, u_low])
+        self.assertNotIn("cost_usd", bare_model)
+
+    def test_report_omits_cost_when_prior_attempt_left_no_record(self):
+        c = ctx(["DeepSeek Flash", "Opus"])
+        order = thinking.order_of(c)
+        report = thinking.report(
+            ctx=c, ledger=ledger(model="claude-opus", cost=0.02), asked=order[1],
+            switches=[thinking.Switch(left=order[0], reason="stalled", minutes=3)],
+            prior_usage=[thinking.unknown_usage()])
+        self.assertEqual(report.usage["model"], "claude-opus")
+        self.assertEqual(report.usage["input_tokens"], 1200)
+        self.assertEqual(report.usage["output_tokens"], 300)
+        self.assertNotIn("cost_usd", report.usage)
+        self.assertNotIn("cost_unknown", report.usage)
+        self.assertEqual(report.route["reason"], "stalled")
+        self.assertEqual(report.route["minutes"], 3)
+
 
 class TheRouteReport(unittest.TestCase):
     def test_a_step_that_never_moved_says_nothing(self):
