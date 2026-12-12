@@ -87,7 +87,6 @@ class TurnResult:
     usage: dict = field(default_factory=dict)
     # The model this turn was pinned to, when the order Talvan sent named one.
     asked_model: str = ""
-    asked_provider: str = ""
 
 
 def _hermes_base() -> list[str]:
@@ -442,5 +441,4 @@ def _run_once(prompt: str, settings: Settings, source: str,
         events=events,
         usage=ledger,
         asked_model=str(model or settings.model or ""),
-        asked_provider=str(provider if provider is not None else settings.provider or ""),
     )

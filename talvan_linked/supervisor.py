@@ -788,8 +788,9 @@ class Seat:
         step time limit (``turn_timeout_seconds``). A model that fails (its provider ended the
         turn, or it went quiet) is left for the next one, and the step says which model was
         left and why. A turn whose answer cannot be read is asked again on the same model, up
-        to three times, summing the usage across retries before moving on. With no order from
-        Talvan there is one model, the seat's own, and every failure ends the run as before.
+        to three times, summing the usage across every attempt (failed models and retries) on
+        the step. With no order from Talvan there is one model, the seat's own, and every
+        failure ends the run as before.
         """
         models = thinking.models_of(ctx)
         order = thinking.order_of(ctx)
@@ -798,30 +799,27 @@ class Seat:
         step_ceiling = float(self.settings.turn_timeout_seconds or DEFAULT_TIMEOUT)
         deadline = time.monotonic() + step_ceiling
         switches: list[thinking.Switch] = []
+        attempts: list[dict] = []
         problem = "empty"
         last_error: Optional[TurnError] = None
         last_partial = ""
-        last_ledger: dict = {}
-        last_latency_ms = 0
-        last_prior: list[dict] = []
-        last_asked: Optional[thinking.Model] = None
         candidates: list[Optional[thinking.Model]] = list(order) if order else [None]
 
-        def _stop_error(exc: TurnError, asked_model: Optional[thinking.Model],
-                        prior: list[dict], *, ran_model: bool) -> TurnError:
-            """Keep earlier model switches, accumulated same-model usage and any partial work
+        def _stop_error(exc: TurnError, asked_model: Optional[thinking.Model], *,
+                        ran_model: bool) -> TurnError:
+            """Keep earlier model switches, accumulated step usage and any partial work
             when the step ends on a non-model stop (ceiling, cancel, start)."""
-            if not switches and not prior:
+            cur_work = ran_model and bool(exc.partial or exc.usage)
+            if not switches and not attempts and (not cur_work or asked_model is None):
                 return exc
             partial = exc.partial or last_partial
-            has_work = ran_model and bool(exc.partial or exc.usage or prior)
             report = thinking.report(
                 ctx=ctx,
-                ledger=exc.usage if has_work else {},
-                asked=asked_model if has_work else None,
+                ledger=exc.usage if cur_work else {},
+                asked=asked_model if cur_work else None,
                 switches=switches,
-                to_name=(None if has_work else ""),
-                prior_usage=prior if has_work else None,
+                to_name=(None if cur_work else ""),
+                prior_usage=attempts or None,
             )
             wrapped = OrderExhausted(exc, report, switches)
             if partial and not wrapped.partial:
@@ -832,8 +830,6 @@ class Seat:
             has_next = idx + 1 < len(candidates)
             nudge = ""
             last_error = None
-            last_asked = asked
-            model_prior: list[dict] = []
             for _ in range(3):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -841,7 +837,7 @@ class Seat:
                         f"the Hermes turn was stopped at its {max(1, round(step_ceiling))}s ceiling",
                         kind="ceiling",
                     )
-                    raise _stop_error(exc, asked, model_prior, ran_model=bool(model_prior))
+                    raise _stop_error(exc, asked, ran_model=False)
                 brief = prompt_mod.build_prompt(ctx, steers=steers, nudge=nudge, results=results,
                                                 pending=pending,
                                                 owner_label=self.settings.owner_label)
@@ -860,8 +856,12 @@ class Seat:
                     if not reason or not order or asked is None:
                         # The seat stopped this turn, Hermes would not start, or there is no next
                         # model to move to: the run ends saying why, keeping any switches or
-                        # earlier retry usage already spent on this step.
-                        raise _stop_error(exc, asked, model_prior, ran_model=True) from None
+                        # earlier attempt usage already spent on this step.
+                        raise _stop_error(exc, asked, ran_model=True) from None
+                    if exc.usage:
+                        attempt_usage = thinking.usage_report(exc.usage, models, asked)
+                        if attempt_usage:
+                            attempts.append(attempt_usage)
                     switches.append(thinking.Switch(left=asked, reason=reason,
                                                     minutes=exc.minutes))
                     log.warning("run %s: %s failed (%s); %s", run, asked.name, reason,
@@ -872,12 +872,8 @@ class Seat:
                            cost_usd=(exc.usage or {}).get("estimated_cost_usd"),
                            error=str(exc)[:300])
                     last_error = exc
-                    last_prior = list(model_prior)
                     break
                 self.status.bump("turns")
-                last_ledger = turn.usage or {}
-                last_latency_ms = turn.duration_ms
-                last_prior = list(model_prior)
                 log.info("turn for %s: %d chars, %d ms, session %s%s", run, len(turn.text),
                          turn.duration_ms, turn.session_id or "?",
                          f", on {asked.name}" if asked else "")
@@ -895,7 +891,7 @@ class Seat:
                     problem = "block"
                     attempt_usage = thinking.usage_report(turn.usage, models, asked, turn.duration_ms)
                     if attempt_usage:
-                        model_prior.append(attempt_usage)
+                        attempts.append(attempt_usage)
                     log.warning("the turn's Talvan block was unusable (%s); asking once more", exc)
                     record("turn.unreadable_block", run=run, step=step_no, error=str(exc))
                     nudge = (f"Your Talvan block could not be read: {exc}. If you still need Talvan to "
@@ -907,7 +903,7 @@ class Seat:
                     return Turn(answer, thinking.report(
                         ctx=ctx, ledger=turn.usage, asked=asked,
                         latency_ms=turn.duration_ms, switches=switches,
-                        prior_usage=model_prior))
+                        prior_usage=attempts))
                 # A turn that ends with an empty message posts an empty step, and Talvan shows the
                 # person "The model gave no answer" with the run failed: the seat looks broken and
                 # nobody learns why. The commonest cause is a restart that killed the turn in flight
@@ -915,7 +911,7 @@ class Seat:
                 problem = "empty"
                 attempt_usage = thinking.usage_report(turn.usage, models, asked, turn.duration_ms)
                 if attempt_usage:
-                    model_prior.append(attempt_usage)
+                    attempts.append(attempt_usage)
                 log.warning("turn for %s ended with no answer (%d chars, %d events, %.0fs, exit %s%s); "
                             "asking once more", run, len(turn.text), turn.events,
                             turn.duration_ms / 1000.0, turn.exit_code,
@@ -938,8 +934,8 @@ class Seat:
                        provider=asked.provider, reason="error", problem=problem)
         if last_error is not None:
             report = thinking.report(
-                ctx=ctx, ledger=last_error.usage, asked=last_asked, switches=switches,
-                to_name="", prior_usage=last_prior)
+                ctx=ctx, ledger={}, asked=None, switches=switches,
+                to_name="", prior_usage=attempts or None)
             wrapped = OrderExhausted(last_error, report, switches)
             if last_partial and not wrapped.partial:
                 wrapped.partial = last_partial
@@ -949,9 +945,8 @@ class Seat:
         record("turn.gave_up", run=run, step=step_no, problem=problem)
         return Turn(prompt_mod.Answer(
             text=(EMPTY_ANSWER_TEXT if problem == "empty" else UNREADABLE_BLOCK_TEXT), calls=[]),
-            thinking.report(ctx=ctx, ledger=last_ledger, asked=last_asked,
-                            latency_ms=last_latency_ms, switches=switches,
-                            to_name="" if switches else None, prior_usage=last_prior))
+            thinking.report(ctx=ctx, ledger={}, asked=None, switches=switches,
+                            to_name="" if switches else None, prior_usage=attempts or None))
 
     def _turn_settings(self, ctx: dict) -> Settings:
         """The settings one turn runs with.
@@ -1052,27 +1047,33 @@ class Seat:
         """A turn that could not finish: post what it produced, then say why it stopped.
 
         The answer, the reasoning and the list of changes are the expensive part; the issue's
-        failure was that a stopped turn threw all of it away. A partial answer goes as the next
-        step, and `/end {error}` fails the session naming the reason, so nothing is silent. What
-        the turn cost and which models were left go on that same step: the model ran and was paid
-        for, so the month's spend counts it.
+        failure was that a stopped turn threw all of it away. A partial answer — or a failed turn
+        that already spent tokens or switched models — goes as the next step with
+        ``outcome="failed"``, and ``/end {error}`` fails the session if the step did not already
+        close it. What the turn cost and which models were left go on that same step: the models
+        ran and were paid for, so the month's spend counts them.
         """
         if report is None and exc.usage:
             report = thinking.StepReport(
                 usage=thinking.usage_report(exc.usage, thinking.models_of(ctx)))
         text = (exc.partial or "").strip()
-        if text:
+        has_report = bool(report and (report.usage or report.route))
+        if text or has_report:
             step_no = int(session.get("steps") or 0) + 1
-            # The text is a message, so a text-only step ends the session. Say in that same step
-            # why it stopped, or the person reads half an answer as a finished one.
-            body = (f"{text}\n\n**Stopped before finishing:** {exc}. Above is the work it had "
-                    "done; ask again to continue.")
+            if text:
+                # The text is a message, so a text-only step ends the session. Say in that same
+                # step why it stopped, or the person reads half an answer as a finished one.
+                body = (f"{text}\n\n**Stopped before finishing:** {exc}. Above is the work it had "
+                        "done; ask again to continue.")
+            else:
+                body = f"No model finished this turn. {exc}"
             try:
                 out = self.client.step(  # type: ignore[union-attr]
                     run, step_no, body, [],
-                    usage=report.usage if report else None,
-                    route=report.route if report else None,
-                    note=report.note if report else None)
+                    usage=(report.usage or None) if report else None,
+                    route=(report.route or None) if report else None,
+                    note=(report.note or None) if report else None,
+                    outcome="failed")
                 self.status.bump("steps")
                 self.status.update_run(run, last_step_at=now_iso(),
                                        session_state=out.get("state") or "working")

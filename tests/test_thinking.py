@@ -64,6 +64,57 @@ class TheOrder(unittest.TestCase):
         self.assertEqual(len(order), thinking.MAX_MODELS)
         self.assertEqual([m.model for m in order], [f"m-{i}" for i in range(thinking.MAX_MODELS)])
 
+    def test_models_of_drops_empty_model_or_provider(self):
+        rows = [
+            {"label": "No Model", "provider": "deepseek", "model": "", "tier": "low"},
+            {"label": "Missing Model", "provider": "deepseek", "tier": "low"},
+            {"label": "No Provider", "provider": "", "model": "deepseek-flash", "tier": "low"},
+            {"label": "Missing Provider", "model": "deepseek-flash", "tier": "low"},
+            {"label": "Good", "provider": "deepseek", "model": "deepseek-flash", "tier": "low"},
+        ]
+        self.assertEqual([m.label for m in thinking.models_of({"models": rows})], ["Good"])
+
+    def test_models_of_drops_model_or_provider_over_200_chars(self):
+        exact = "a" * thinking.MAX_NAME_LEN
+        too_long = "a" * (thinking.MAX_NAME_LEN + 1)
+        rows = [
+            {"label": "Long Model", "provider": "deepseek", "model": too_long, "tier": "low"},
+            {"label": "Long Provider", "provider": too_long, "model": "deepseek-flash", "tier": "low"},
+            {"label": "Boundary", "provider": exact, "model": exact, "tier": "low"},
+        ]
+        self.assertEqual([m.label for m in thinking.models_of({"models": rows})], ["Boundary"])
+
+    def test_models_of_drops_model_or_provider_starting_with_dash(self):
+        rows = [
+            {"label": "Dash Model", "provider": "deepseek", "model": "-m", "tier": "low"},
+            {"label": "Flag Model", "provider": "deepseek", "model": "--eval", "tier": "low"},
+            {"label": "Dash Provider", "provider": "--provider", "model": "deepseek-flash", "tier": "low"},
+            {"label": "Inner Dash", "provider": "open-router", "model": "deepseek-flash", "tier": "low"},
+        ]
+        self.assertEqual([m.label for m in thinking.models_of({"models": rows})], ["Inner Dash"])
+
+    def test_models_of_drops_model_or_provider_with_whitespace(self):
+        rows = [
+            {"label": "Space Model", "provider": "deepseek", "model": "deepseek flash", "tier": "low"},
+            {"label": "Tab Model", "provider": "deepseek", "model": "deepseek\tflash", "tier": "low"},
+            {"label": "Lead Space Model", "provider": "deepseek", "model": " deepseek-flash", "tier": "low"},
+            {"label": "Space Provider", "provider": "deep seek", "model": "deepseek-flash", "tier": "low"},
+            {"label": "Newline Provider", "provider": "deepseek\n", "model": "deepseek-flash", "tier": "low"},
+            {"label": "DeepSeek Flash", "provider": "deepseek", "model": "deepseek-flash", "tier": "low"},
+        ]
+        self.assertEqual([m.label for m in thinking.models_of({"models": rows})], ["DeepSeek Flash"])
+
+    def test_models_of_drops_model_or_provider_with_control_chars(self):
+        rows = [
+            {"label": "Nul Model", "provider": "deepseek", "model": "deepseek\x00flash", "tier": "low"},
+            {"label": "Esc Model", "provider": "deepseek", "model": "deepseek\x1b[31m", "tier": "low"},
+            {"label": "Del Model", "provider": "deepseek", "model": "deepseek\x7f", "tier": "low"},
+            {"label": "Nul Provider", "provider": "deep\x00seek", "model": "deepseek-flash", "tier": "low"},
+            {"label": "Esc Provider", "provider": "\x1bdeepseek", "model": "deepseek-flash", "tier": "low"},
+            {"label": "Clean", "provider": "deepseek", "model": "deepseek/flash:v1", "tier": "low"},
+        ]
+        self.assertEqual([m.label for m in thinking.models_of({"models": rows})], ["Clean"])
+
 
 class TheReason(unittest.TestCase):
     def test_the_codes_talvan_reads(self):
@@ -149,8 +200,15 @@ class TheReason(unittest.TestCase):
 
     def test_a_rate_limit_is_never_the_monthly_limit(self):
         # On the job page `limit` reads "the monthly limit for strong models was reached", so a
-        # throttled provider must not borrow that word.
-        self.assertNotIn("limit", thinking.REASONS)
+        # throttled provider must not map to `limit` or show monthly-limit wording.
+        model = thinking.models_of(ctx())[0]
+        for msg in ("HTTP 429: rate limit reached", "Too Many Requests", "provider rate_limit exceeded"):
+            reason = thinking.reason_for(msg)
+            self.assertEqual(reason, "unavailable")
+            self.assertNotEqual(reason, "limit")
+            words = thinking.Switch(left=model, reason=reason).words()
+            self.assertEqual(words, "not available")
+            self.assertNotIn("limit", words.lower())
 
 
 class TheUsageReport(unittest.TestCase):
@@ -202,14 +260,36 @@ class TheUsageReport(unittest.TestCase):
             "latency_ms": 1000,
         })
 
-    def test_sum_usage_skips_other_models_and_keeps_unknown_costs_unreported(self):
+    def test_sum_usage_charges_failed_model_before_switch(self):
         models = thinking.models_of(ctx())
-        u_unknown = thinking.usage_report({**ledger(cost=0.0), "cost_status": "unknown"}, models)
-        self.assertNotIn("cost_usd", thinking.sum_usage([u_unknown, u_unknown]))
         u_low = thinking.usage_report(ledger(model="deepseek-flash", cost=0.02), models, None, 100)
-        u_strong = thinking.usage_report(ledger(model="claude-opus", cost=1.2), models, None, 200)
-        self.assertEqual(thinking.sum_usage([u_low, u_strong]), u_strong,
-                         "spend from another serving model must not land on the strong model")
+        u_strong = thinking.usage_report(ledger(model="claude-opus", cost=0.02), models, None, 200)
+        total = thinking.sum_usage([u_low, u_strong])
+        self.assertEqual(total, {
+            "model": "claude-opus",
+            "input_tokens": 2400,
+            "output_tokens": 600,
+            "cost_usd": 0.04,
+            "latency_ms": 300,
+        })
+
+    def test_sum_usage_drops_cost_when_partly_priced(self):
+        models = thinking.models_of(ctx())
+        u_priced = thinking.usage_report(ledger(model="deepseek-flash", cost=0.02), models, None, 100)
+        u_unknown = thinking.usage_report(
+            {**ledger(model="claude-opus", cost=0.0), "cost_status": "unknown"}, models, None, 200)
+        self.assertNotIn("cost_usd", thinking.sum_usage([u_unknown, u_unknown]))
+        partly_first = thinking.sum_usage([u_priced, u_unknown])
+        self.assertNotIn("cost_usd", partly_first, "one unpriced attempt makes step cost unknown")
+        self.assertEqual(partly_first["model"], "claude-opus")
+        self.assertEqual(partly_first["input_tokens"], 2400)
+        self.assertEqual(partly_first["output_tokens"], 600)
+        partly_second = thinking.sum_usage([u_unknown, u_priced])
+        self.assertNotIn("cost_usd", partly_second)
+        self.assertEqual(partly_second["model"], "deepseek-flash")
+        # An attempt that recorded zero tokens and no cost does not hide real spend.
+        u_zero = {"model": "deepseek-flash", "input_tokens": 0, "output_tokens": 0}
+        self.assertEqual(thinking.sum_usage([u_zero, u_priced])["cost_usd"], 0.02)
 
     def test_report_adds_prior_usage_from_same_model_retries(self):
         c = ctx(["DeepSeek Flash"])
@@ -221,6 +301,20 @@ class TheUsageReport(unittest.TestCase):
         self.assertEqual(report.usage["input_tokens"], 2400)
         self.assertEqual(report.usage["output_tokens"], 600)
         self.assertEqual(report.usage["latency_ms"], 800)
+
+    def test_report_charges_failed_model_before_switch(self):
+        c = ctx(["DeepSeek Flash", "Opus"])
+        order = thinking.order_of(c)
+        prior = [thinking.usage_report(
+            ledger(model="deepseek-flash", cost=0.02, failed=True), thinking.models_of(c), order[0])]
+        report = thinking.report(
+            ctx=c, ledger=ledger(model="claude-opus", cost=0.02), asked=order[1],
+            switches=[thinking.Switch(left=order[0], reason="unavailable")],
+            prior_usage=prior)
+        self.assertEqual(report.usage["model"], "claude-opus")
+        self.assertEqual(report.usage["cost_usd"], 0.04)
+        self.assertEqual(report.usage["input_tokens"], 2400)
+        self.assertEqual(report.usage["output_tokens"], 600)
 
 
 class TheRouteReport(unittest.TestCase):

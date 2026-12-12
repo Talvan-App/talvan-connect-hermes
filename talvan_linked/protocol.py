@@ -243,7 +243,7 @@ class Client:
 
     def step(self, run: str, step: int, text: str = "", calls: Optional[list] = None,
              note: Optional[str] = None, usage: Optional[dict] = None,
-             route: Optional[dict] = None) -> dict:
+             route: Optional[dict] = None, outcome: Optional[str] = None) -> dict:
         body: dict[str, Any] = {"step": int(step), "text": text or "", "calls": list(calls or [])}
         if note:
             body["note"] = note
@@ -254,6 +254,8 @@ class Client:
             body["usage"] = usage
         if route:
             body["route"] = route
+        if outcome:
+            body["outcome"] = outcome
         # A step runs Talvan's tools; give it room.
         _, data = self._post(f"/v1/ai-agent-runtime/runs/{urllib.parse.quote(run)}/steps", body, timeout=180)
         return data or {}

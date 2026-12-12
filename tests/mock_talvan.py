@@ -307,7 +307,8 @@ class MockTalvan:
         calls = body.get("calls") or []
         self.steps.append({"run": run_id, "step": step, "text": body.get("text") or "",
                            "calls": calls, "note": body.get("note"),
-                           "usage": body.get("usage"), "route": body.get("route")})
+                           "usage": body.get("usage"), "route": body.get("route"),
+                           "outcome": body.get("outcome")})
         session["steps"] = step
         results = []
         for call in calls:
@@ -317,7 +318,13 @@ class MockTalvan:
             results.append({"call_id": call.get("id"), "name": name, "ok": True,
                             "output": {"call": name, "echo": call.get("input")}})
         if not calls:
-            session["state"] = "done"
+            outcome = str(body.get("outcome") or "").strip().lower()
+            if outcome in ("failed", "error"):
+                session["state"] = "failed"
+            elif outcome in ("time_limit", "timeout", "timed_out"):
+                session["state"] = "stopped"
+            else:
+                session["state"] = "done"
         done = session["state"] not in ("queued", "working")
         return 200, {"run": run_id, "state": session["state"], "reason": None,
                      "left": 33 - step, "results": results, "changes": [], "steers": [],

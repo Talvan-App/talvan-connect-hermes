@@ -14,16 +14,15 @@ Everything here is pure: it reads a context and a ledger and answers the
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 # The most models one job tries, matching Talvan's agent-page cap (MODELS_MAX).
 MAX_MODELS = 20
+# Longest model or provider id accepted from a wake before passing to Hermes CLI flags.
+MAX_NAME_LEN = 200
 
-# The reasons Talvan reads by code. ``limit`` is deliberately not one of them: on
-# the job page it means the monthly limit for strong models, never a provider's
-# rate limit, so a throttled provider reads as ``unavailable``.
-REASONS = ("out_of_credits", "stalled", "refused", "error", "unavailable")
 # Why a step ran on a strong model, in the words that follow "because".
 WHYS = ("planning", "failures", "best", "hard", "only_strong")
 
@@ -32,6 +31,9 @@ WHYS = ("planning", "failures", "best", "hard", "only_strong")
 OWN_CHAIN = "Hermes used its own backup chain"
 
 # The same words the job page uses, so a note and the page's own line agree.
+# ``limit`` is deliberately not one of the codes returned by ``reason_for``: on the job page
+# it means the monthly limit for strong models, never a provider's rate limit, so a throttled
+# provider reads as ``unavailable``.
 _REASON_WORDS = {
     "out_of_credits": "out of credits",
     "stalled": "no progress for {minutes} minutes",
@@ -174,6 +176,20 @@ def _money(value: Any) -> Optional[float]:
     return amount
 
 
+def _valid_name(value: Any) -> str:
+    """Check a model or provider name before it can become a CLI argument.
+
+    Drops anything that is not a string, empty, over ``MAX_NAME_LEN`` characters,
+    starts with a dash, or holds whitespace or control characters.
+    """
+    if not isinstance(value, str) or not value or len(value) > MAX_NAME_LEN or value.startswith("-"):
+        return ""
+    for ch in value:
+        if ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch).startswith("C"):
+            return ""
+    return value
+
+
 def models_of(ctx: Any) -> list[Model]:
     """The models the context lists, in the list's own order."""
     rows = ctx.get("models") if isinstance(ctx, dict) else None
@@ -181,11 +197,12 @@ def models_of(ctx: Any) -> list[Model]:
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict):
             continue
-        model, label = _text(row.get("model")), _text(row.get("label"))
-        if not model and not label:
+        model = _valid_name(row.get("model"))
+        provider = _valid_name(row.get("provider"))
+        if not model or not provider:
             continue
-        out.append(Model(label=label or model, model=model or label,
-                         provider=_text(row.get("provider")),
+        label = _text(row.get("label")) or model
+        out.append(Model(label=label, model=model, provider=provider,
                          tier=_text(row.get("tier")).lower()))
     return out
 
@@ -324,13 +341,20 @@ def usage_report(ledger: Any, models: list[Model], asked: Optional[Model] = None
     return out
 
 
-def sum_usage(usages: list[dict]) -> dict:
-    """Combine usage reports from retries on the same model.
+def _has_tokens(item: dict) -> bool:
+    """Whether an attempt actually consumed or produced tokens on a model."""
+    return ((_int(item.get("input_tokens")) or 0) > 0
+            or (_int(item.get("output_tokens")) or 0) > 0)
 
-    A step that retries an empty or unreadable turn on the same model spent tokens and
-    money on every attempt, not only the last one. Entries whose model differs from the
-    settling model are skipped so an internal Hermes backup-chain switch never bills one
-    model's spend onto another model's monthly cap.
+
+def sum_usage(usages: list[dict]) -> dict:
+    """Combine usage reports across every attempt in a step.
+
+    A step that tried a failing model before switching, or retried an empty or
+    unreadable turn, spent tokens and money on every attempt, not only the last
+    one. ``model`` stays the model that settled (the last named one). If any
+    attempt has tokens without a usable cost, ``cost_usd`` is omitted so the
+    step reads unknown rather than under-reporting spend.
     """
     items = [u for u in usages if isinstance(u, dict) and u]
     if not items:
@@ -341,24 +365,26 @@ def sum_usage(usages: list[dict]) -> dict:
         if name:
             model = name
             break
-    matching = [
-        item for item in items
-        if not model or not _text(item.get("model"))
-        or _text(item.get("model")).lower() == model.lower()
-    ]
     out: dict[str, Any] = {}
     if model:
         out["model"] = model
     for key in ("input_tokens", "output_tokens"):
-        vals = [v for v in (_int(item.get(key)) for item in matching) if v is not None]
+        vals = [v for v in (_int(item.get(key)) for item in items) if v is not None]
         if vals:
             out[key] = sum(vals)
-    costs = [v for v in (_money(item.get("cost_usd")) for item in matching) if v is not None]
-    if costs:
+    costs: list[float] = []
+    unpriced = False
+    for item in items:
+        cost = _money(item.get("cost_usd"))
+        if cost is not None:
+            costs.append(cost)
+        elif _has_tokens(item):
+            unpriced = True
+    if costs and not unpriced:
         # Keep decimal notation within Talvan's 12-decimal numeric check (avoid float drift
         # like 0.030000000000000002).
         out["cost_usd"] = round(sum(costs), 10)
-    latencies = [v for v in (_int(item.get("latency_ms")) for item in matching) if v]
+    latencies = [v for v in (_int(item.get("latency_ms")) for item in items) if v]
     if latencies:
         out["latency_ms"] = sum(latencies)
     return out
@@ -428,7 +454,8 @@ def report(*, ctx: Any, ledger: Any, asked: Optional[Model], latency_ms: Any = 0
 
     ``to_name`` overrides the model the step says it moved to: a step that ends the run because
     every model failed moved nowhere, so it names only what it left. ``prior_usage`` carries
-    usage dicts from earlier retry attempts on the same model so their spend is added up.
+    usage dicts from earlier attempts in this step (including failed models before a switch and
+    same-model retries) so their spend is added up.
     """
     models = models_of(ctx)
     routes = ctx.get("routes") if isinstance(ctx, dict) else None

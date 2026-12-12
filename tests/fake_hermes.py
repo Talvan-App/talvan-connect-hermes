@@ -56,14 +56,20 @@ def write_ledger(*, failed: bool = False, failure: str = "") -> None:
     """What Hermes' ``--usage-file`` writes: the model that served, its tokens, its cost."""
     if not usage_file:
         return
+    unpriced_models = [
+        m.strip() for m in (os.environ.get("TALVAN_FAKE_UNPRICED_MODELS") or "").split(",") if m.strip()
+    ]
+    unpriced = bool(asked_model and asked_model in unpriced_models)
     report = {
         "model": os.environ.get("TALVAN_FAKE_SERVE_AS") or asked_model or "fake-model",
         "provider": asked_provider or "fake",
-        "estimated_cost_usd": float(os.environ.get("TALVAN_FAKE_COST") or 0.02),
+        "estimated_cost_usd": 0.0 if unpriced else float(os.environ.get("TALVAN_FAKE_COST") or 0.02),
         "input_tokens": 120, "output_tokens": 40, "total_tokens": 160,
         "api_calls": 1, "session_id": "local-fake",
         "completed": not failed, "failed": failed,
     }
+    if unpriced:
+        report["cost_status"] = "unknown"
     if failure:
         report["failure"] = failure
     with open(usage_file, "w", encoding="utf-8") as fh:
@@ -102,6 +108,8 @@ extra_stderr = os.environ.get("TALVAN_FAKE_STDERR")
 if extra_stderr:
     print(extra_stderr, file=sys.stderr, flush=True)
 
+emit({"type": "system", "subtype": "init", "model": "fake", "session_id": "s"})
+
 # A model the seat pinned that its provider will not serve: the turn ends with an error and the
 # ledger says the run failed, exactly as a throttled or out-of-credits provider does.
 fail_models = [m.strip() for m in (os.environ.get("TALVAN_FAKE_FAIL_MODELS") or "").split(",") if m.strip()]
@@ -114,8 +122,6 @@ if asked_model and asked_model in fail_models:
     write_ledger(failed=True, failure=ledger_failure)
     emit({"type": "result", "session_id": "local-fake", "exit_code": 1, "text": "", "error": why})
     raise SystemExit(1)
-
-emit({"type": "system", "subtype": "init", "model": "fake", "session_id": "s"})
 
 # A model that goes quiet: it says it started and then says nothing, so the seat's own silence
 # limit is what stops it.

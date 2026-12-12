@@ -317,8 +317,29 @@ class TheOrderTalvanSends(SeatCase):
         self.assertEqual(self.tried(), ["deepseek-flash", "claude-opus"])
         step = self.mock.step_bodies()[0]
         self.assertEqual(step["usage"]["model"], "claude-opus")
+        self.assertEqual(step["usage"]["cost_usd"], 0.04,
+                         "failed model (0.02) and answering model (0.02) are both charged")
+        self.assertEqual(step["usage"]["input_tokens"], 240)
+        self.assertEqual(step["usage"]["output_tokens"], 80)
         self.assertEqual(step["route"], {"from": "DeepSeek Flash", "to": "Opus",
                                          "reason": "unavailable", "why": "failures", "failed": 1})
+
+    def test_partly_priced_switch_leaves_cost_unknown(self):
+        os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash"
+        os.environ["TALVAN_FAKE_FAIL_REASON"] = "HTTP 429: rate limit reached"
+        os.environ["TALVAN_FAKE_UNPRICED_MODELS"] = "deepseek-flash"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash", "Opus"]))
+        self.answers("Fixed on the strong model.")
+
+        self.seat().run_forever(once=True)
+
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["usage"]["model"], "claude-opus")
+        self.assertEqual(step["usage"]["input_tokens"], 240)
+        self.assertEqual(step["usage"]["output_tokens"], 80)
+        self.assertNotIn("cost_usd", step["usage"],
+                         "an unpriced failed attempt makes the step cost unknown")
 
     def test_a_model_that_goes_quiet_is_left_for_the_next_one(self):
         os.environ["TALVAN_FAKE_STALL_MODELS"] = "deepseek-flash"
@@ -346,10 +367,21 @@ class TheOrderTalvanSends(SeatCase):
         self.seat().run_forever(once=True)
 
         self.assertEqual(self.tried(), ["deepseek-flash", "claude-opus"])
-        self.assertEqual(self.mock.step_bodies(), [], "nothing was produced to post")
-        error = self.mock.ended_bodies[-1].get("error") or ""
-        self.assertIn("DeepSeek Flash stopped (refused the job).", error)
-        self.assertIn("Opus stopped (refused the job).", error)
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1, "one step posts the spend and route when every model fails")
+        step = steps[0]
+        self.assertIn("No model finished", step["text"])
+        self.assertIn("DeepSeek Flash stopped (refused the job).", step["text"])
+        self.assertIn("Opus stopped (refused the job).", step["text"])
+        self.assertEqual(step["outcome"], "failed")
+        self.assertEqual(step["usage"]["model"], "claude-opus")
+        self.assertEqual(step["usage"]["cost_usd"], 0.04)
+        self.assertEqual(step["usage"]["input_tokens"], 240)
+        self.assertEqual(step["usage"]["output_tokens"], 80)
+        self.assertEqual(step["route"], {"from": "Opus", "reason": "refused"})
+        self.assertIn("DeepSeek Flash stopped (refused the job).", step["note"])
+        self.assertIn("Opus stopped (refused the job).", step["note"])
+        self.assertEqual(self.mock.session["state"], "failed")
 
     def test_a_hermes_backup_chain_moving_the_model_is_said_not_hidden(self):
         os.environ["TALVAN_FAKE_SERVE_AS"] = "claude-opus"
@@ -390,9 +422,10 @@ class TheOrderTalvanSends(SeatCase):
         step = self.mock.step_bodies()[0]
         self.assertIn("empty message", step["text"])
         self.assertEqual(step["usage"]["model"], "claude-opus")
-        self.assertEqual(step["usage"]["cost_usd"], 0.06, "all three retries on Opus are added up")
-        self.assertEqual(step["usage"]["input_tokens"], 360)
-        self.assertEqual(step["usage"]["output_tokens"], 120)
+        self.assertEqual(step["usage"]["cost_usd"], 0.08,
+                         "failed DeepSeek Flash (0.02) and three retries on Opus (0.06) are summed")
+        self.assertEqual(step["usage"]["input_tokens"], 480)
+        self.assertEqual(step["usage"]["output_tokens"], 160)
         self.assertNotIn("to", step["route"])
 
     def test_retries_on_the_same_model_add_up_cost_and_tokens(self):
@@ -454,9 +487,16 @@ class TheOrderTalvanSends(SeatCase):
         elapsed = time.time() - started
 
         self.assertLess(elapsed, 3.5, "the second model shares the step's single time limit")
-        error = self.mock.ended_bodies[-1].get("error") or ""
-        self.assertIn("DeepSeek Flash stopped (not available).", error)
-        self.assertIn("ceiling", error)
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1)
+        step = steps[0]
+        self.assertIn("No model finished", step["text"])
+        self.assertIn("DeepSeek Flash stopped (not available).", step["text"])
+        self.assertIn("ceiling", step["text"])
+        self.assertEqual(step["outcome"], "failed")
+        self.assertEqual(step["usage"]["cost_usd"], 0.02)
+        self.assertEqual(step["route"], {"from": "DeepSeek Flash", "reason": "unavailable"})
+        self.assertEqual(self.mock.session["state"], "failed")
 
     def test_stopping_a_later_model_keeps_earlier_switches_on_the_step(self):
         os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash"
@@ -517,6 +557,7 @@ class TheOrderTalvanSends(SeatCase):
         t.join(timeout=2)
         self.assertEqual(raised.exception.report.route["from"], "DeepSeek Flash")
         self.assertEqual(raised.exception.report.route["reason"], "out_of_credits")
+        self.assertEqual(raised.exception.report.usage["cost_usd"], 0.02)
 
     def test_a_server_that_sends_no_order_leaves_the_seat_on_its_own_model(self):
         self.mock.queue_session("Fix the failing import in ENG-412")
