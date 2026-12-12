@@ -447,6 +447,28 @@ def note_for(switches: list[Switch], to_name: str = "") -> str:
     return f"{line} Moved to {to_name}." if to_name else line
 
 
+# What a step says when Talvan sent an order and none of its labels named a model the seat
+# could run: the seat falls back to its own model, and says so rather than letting the step
+# read as if the order had chosen it.
+NO_ORDER_MATCH = "Talvan's order named no model the seat could run, so it used its own model."
+
+
+def unmatched_order(ctx: Any) -> str:
+    """The line for a job whose order named nothing the seat could run, or ``""``.
+
+    A wake that lists no models, or a server too old to send an order, leaves the seat
+    on its own model by design and says nothing. An order naming only labels the list
+    does not have, or only rows the seat had to drop, is a different thing: a person
+    set an order and it was not run.
+    """
+    rows = ctx.get("models") if isinstance(ctx, dict) else None
+    routes = ctx.get("routes") if isinstance(ctx, dict) else None
+    labels = routes.get("order") if isinstance(routes, dict) else None
+    if not isinstance(rows, list) or not rows or not isinstance(labels, list) or not labels:
+        return ""
+    return "" if order_of(ctx) else NO_ORDER_MATCH
+
+
 def report(*, ctx: Any, ledger: Any, asked: Optional[Model], latency_ms: Any = 0,
            switches: Optional[list[Switch]] = None, to_name: Optional[str] = None,
            prior_usage: Optional[list[dict]] = None) -> StepReport:
@@ -455,7 +477,8 @@ def report(*, ctx: Any, ledger: Any, asked: Optional[Model], latency_ms: Any = 0
     ``to_name`` overrides the model the step says it moved to: a step that ends the run because
     every model failed moved nowhere, so it names only what it left. ``prior_usage`` carries
     usage dicts from earlier attempts in this step (including failed models before a switch and
-    same-model retries) so their spend is added up.
+    same-model retries) so their spend is added up. An order whose labels named nothing the
+    seat could run adds one line to the note, so the step never reads as if the order chose it.
     """
     models = models_of(ctx)
     routes = ctx.get("routes") if isinstance(ctx, dict) else None
@@ -471,8 +494,12 @@ def report(*, ctx: Any, ledger: Any, asked: Optional[Model], latency_ms: Any = 0
     said = to_name if to_name is not None else (ran.name if ran is not None else raw)
     current = usage_report(ledger, models, asked, latency_ms)
     usage = sum_usage([*(prior_usage or []), current]) if prior_usage else current
+    note = note_for(moves, said)
+    unmatched = unmatched_order(ctx)
+    if unmatched:
+        note = f"{note} {unmatched}" if note else unmatched
     return StepReport(
         usage=usage,
         route=route_report(routes, moves, ran, said),
-        note=note_for(moves, said),
+        note=note,
     )

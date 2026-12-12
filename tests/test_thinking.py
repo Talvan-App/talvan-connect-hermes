@@ -395,5 +395,39 @@ class TheRouteReport(unittest.TestCase):
         self.assertEqual(report.route["from"], "Opus")
 
 
+class TheUnmatchedOrder(unittest.TestCase):
+    """An order a person set and the seat could not run is said on the step, not hidden."""
+
+    def test_an_order_naming_nothing_in_the_list_is_said(self):
+        report = thinking.report(ctx=ctx(["Ghost"]), ledger=ledger(), asked=None)
+        self.assertEqual(report.note, thinking.NO_ORDER_MATCH)
+
+    def test_an_order_naming_only_rows_the_seat_had_to_drop_is_said(self):
+        c = {"models": [{"label": "Blank Provider", "provider": "", "model": "deepseek-flash"}],
+             "routes": {"order": ["Blank Provider"]}}
+        report = thinking.report(ctx=c, ledger=ledger(), asked=None)
+        self.assertEqual(report.note, thinking.NO_ORDER_MATCH)
+
+    def test_an_order_the_seat_ran_says_nothing(self):
+        c = ctx(["DeepSeek Flash"])
+        report = thinking.report(ctx=c, ledger=ledger(), asked=thinking.order_of(c)[0])
+        self.assertEqual(report.note, "")
+
+    def test_a_wake_with_no_models_or_no_order_says_nothing(self):
+        for c in ({}, {"models": []}, {"models": MODELS}, {"models": MODELS, "routes": {}},
+                  {"models": MODELS, "routes": {"order": []}}):
+            self.assertEqual(thinking.report(ctx=c, ledger=ledger(), asked=None).note, "",
+                             f"no order to ignore in {c!r}")
+
+    def test_the_line_sits_after_the_models_the_seat_left(self):
+        c = ctx(["Ghost"])
+        report = thinking.report(
+            ctx=c, ledger=ledger(model="gpt-5-mini"), asked=None,
+            switches=[thinking.Switch(left=thinking.models_of(c)[0], reason="error"),
+                      thinking.Switch(left=thinking.models_of(c)[1], reason="unavailable")])
+        self.assertIn("DeepSeek Flash stopped (stopped with an error).", report.note)
+        self.assertTrue(report.note.endswith(thinking.NO_ORDER_MATCH))
+
+
 if __name__ == "__main__":
     unittest.main()

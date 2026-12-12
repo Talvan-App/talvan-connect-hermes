@@ -570,6 +570,20 @@ class TheOrderTalvanSends(SeatCase):
         self.assertEqual(step["usage"]["model"], "seat-model", "its cost is still reported")
         self.assertIsNone(step["route"])
 
+    def test_an_order_naming_nothing_in_the_list_is_said_on_the_step(self):
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["Ghost"]))
+        self.answers("Fixed.")
+
+        self.seat(model="seat-model", provider="seat-provider").run_forever(once=True)
+
+        self.assertEqual(self.tried(), ["seat-model"], "the order named nothing it could run")
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["usage"]["model"], "seat-model")
+        self.assertIsNone(step["route"])
+        self.assertIn("named no model", step["note"],
+                      "a person set an order and it was not run: the step says so")
+
 
 class RefusedToken(SeatCase):
     def test_a_refused_token_parks_the_seat(self):
