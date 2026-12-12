@@ -13,8 +13,12 @@ Everything here is pure: it reads a context and a ledger and answers the
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
+
+# The most models one job tries, matching Talvan's agent-page cap (MODELS_MAX).
+MAX_MODELS = 20
 
 # The reasons Talvan reads by code. ``limit`` is deliberately not one of them: on
 # the job page it means the monthly limit for strong models, never a provider's
@@ -35,6 +39,56 @@ _REASON_WORDS = {
     "error": "stopped with an error",
     "unavailable": "not available",
 }
+
+# Same status-code prefix as hermes-agent's ``bots/failure_reasons.py``: a bare digit run
+# inside a session id (``Session id: 20261212_074503_4029``) or byte count (``4029 bytes``)
+# must never match as an HTTP status code.
+_STATUS = r"(?:error code:?\s*|status(?:\s*code)?:?\s*|http\s*)"
+
+# Hermes ``bots/failure_reasons.py`` codes mapped onto Talvan's step route vocabulary.
+_HERMES_REASONS: dict[str, str] = {
+    "provider_auth_or_access": "refused",
+    "provider_quota_limit": "out_of_credits",
+    "provider_rate_limit": "unavailable",
+    "provider_server_error": "unavailable",
+    "model_unavailable": "unavailable",
+    "missing_config": "unavailable",
+    "context_overflow": "error",
+    "target_scope_unresolved": "error",
+}
+
+# Standalone mirror of ``bots/failure_reasons.py:_RULES`` for environments where
+# hermes-agent is not on sys.path (CI, unit tests). Precedence matches Hermes: auth
+# outranks quota because real provider 401 bodies can mention "out of funds".
+_HERMES_FALLBACK_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(pat, re.IGNORECASE), code)
+    for pat, code in (
+        (r"could not read this profile's [^(]+\(an internal profile-scoping bug"
+         r"|served_profile_child_env\(inherit_credentials=true\)", "target_scope_unresolved"),
+        (rf"authentication_error|invalid api key|{_STATUS}(?:401|403)\b", "provider_auth_or_access"),
+        (rf"{_STATUS}402\b|out of funds|quota|balance", "provider_quota_limit"),
+        (rf"{_STATUS}429\b|rate.?limit", "provider_rate_limit"),
+        (rf"{_STATUS}5\d{{2}}\b|server[ _]?error|overloaded", "provider_server_error"),
+        (r"context length|context_overflow|maximum context", "context_overflow"),
+        (r"no llm provider configured|missing config|no access token", "missing_config"),
+        (r"model .*(not found|does not exist)|model_not_found", "model_unavailable"),
+    )
+)
+
+# Narrow supplement for Hermes CLI / transport errors that ``classify_agent_error`` leaves
+# as ``unknown``. Every numeric code stays anchored to ``_STATUS`` with a word boundary.
+_EXTRA_REASON_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(pat, re.IGNORECASE), reason)
+    for pat, reason in (
+        (r"refusing this startup model override|\bunauthorized\b|\bforbidden\b"
+         r"|content[ _]policy|permission denied", "refused"),
+        (r"out of credits|insufficient credits|insufficient funds|payment required"
+         r"|billing hard limit", "out_of_credits"),
+        (rf"{_STATUS}404\b|no such model|unknown model|too many requests"
+         r"|service unavailable|temporarily unavailable"
+         r"|connection refused|connection reset|timed out|\btimeout\b", "unavailable"),
+    )
+)
 
 
 @dataclass(frozen=True)
@@ -144,8 +198,8 @@ def find(models: list[Model], name: Any) -> Optional[Model]:
     return None
 
 
-def order_of(ctx: Any) -> list[Model]:
-    """The models this job tries, first to last.
+def order_of(ctx: Any, limit: int = MAX_MODELS) -> list[Model]:
+    """The models this job tries, first to last (capped at *limit*).
 
     Empty means nobody listed models, or the server is older than the order:
     the seat then runs its own, exactly as it did before.
@@ -153,11 +207,14 @@ def order_of(ctx: Any) -> list[Model]:
     models = models_of(ctx)
     routes = ctx.get("routes") if isinstance(ctx, dict) else None
     labels = routes.get("order") if isinstance(routes, dict) else None
-    if not models or not isinstance(labels, list):
+    cap = max(0, int(limit))
+    if not models or not isinstance(labels, list) or not cap:
         return []
     out: list[Model] = []
     seen: set[tuple[str, str]] = set()
     for label in labels:
+        if len(out) >= cap:
+            break
         row = find(models, label)
         if row is None:
             continue
@@ -169,28 +226,52 @@ def order_of(ctx: Any) -> list[Model]:
     return out
 
 
-def reason_for(text: Any) -> str:
+def _classify_hermes(text: str) -> str:
+    """Ask Hermes' own ``bots.failure_reasons.classify_agent_error`` when available,
+    falling back to its exact status-anchored rules when running standalone."""
+    try:
+        from bots.failure_reasons import classify_agent_error  # type: ignore
+
+        return str(classify_agent_error(text) or "unknown")
+    except Exception:
+        for pattern, code in _HERMES_FALLBACK_RULES:
+            if pattern.search(text):
+                return code
+        return "unknown"
+
+
+def _classify_text(text: Any) -> Optional[str]:
+    """Classify one error string, returning None when no known failure class matched."""
+    said = _text(text)
+    if not said:
+        return None
+    code = _classify_hermes(said)
+    if code in _HERMES_REASONS:
+        return _HERMES_REASONS[code]
+    for pattern, reason in _EXTRA_REASON_RULES:
+        if pattern.search(said):
+            return reason
+    return None
+
+
+def reason_for(*texts: Any, ledger: Any = None) -> str:
     """Why a model was left, as one of Talvan's codes.
 
-    The words are Hermes' and the providers'; this reads the ones that have one
-    plain meaning and calls everything else an error.
+    Reads the ``--usage-file`` ledger's ``failure`` field first (which carries the provider
+    error without stderr session-id bookkeeping), then falls back through *texts* in order.
+    Uses Hermes' ``bots.failure_reasons.classify_agent_error`` so bare numbers in session ids
+    or byte counts are never read as HTTP status codes.
     """
-    said = _text(text).lower()
-    if not said:
-        return "error"
-    if any(word in said for word in ("out of credits", "insufficient", "402", "payment", "billing",
-                                     "credit balance", "quota")):
-        return "out_of_credits"
-    if any(word in said for word in ("401", "403", "unauthorized", "forbidden", "invalid api key",
-                                     "authentication", "permission",
-                                     "refusing this startup model override",
-                                     "content policy", "content_policy")):
-        return "refused"
-    if any(word in said for word in ("404", "not found", "does not exist", "no such model",
-                                     "unknown model", "model_not_found", "429", "rate limit",
-                                     "rate_limit", "too many requests", "overloaded", "503", "502",
-                                     "unavailable", "timed out", "timeout", "connection")):
-        return "unavailable"
+    sources: list[Any] = []
+    if isinstance(ledger, dict):
+        failure = _text(ledger.get("failure"))
+        if failure:
+            sources.append(failure)
+    sources.extend(texts)
+    for source in sources:
+        hit = _classify_text(source)
+        if hit is not None:
+            return hit
     return "error"
 
 
@@ -240,6 +321,46 @@ def usage_report(ledger: Any, models: list[Model], asked: Optional[Model] = None
     latency = _int(latency_ms)
     if latency:
         out["latency_ms"] = latency
+    return out
+
+
+def sum_usage(usages: list[dict]) -> dict:
+    """Combine usage reports from retries on the same model.
+
+    A step that retries an empty or unreadable turn on the same model spent tokens and
+    money on every attempt, not only the last one. Entries whose model differs from the
+    settling model are skipped so an internal Hermes backup-chain switch never bills one
+    model's spend onto another model's monthly cap.
+    """
+    items = [u for u in usages if isinstance(u, dict) and u]
+    if not items:
+        return {}
+    model = ""
+    for item in reversed(items):
+        name = _text(item.get("model"))
+        if name:
+            model = name
+            break
+    matching = [
+        item for item in items
+        if not model or not _text(item.get("model"))
+        or _text(item.get("model")).lower() == model.lower()
+    ]
+    out: dict[str, Any] = {}
+    if model:
+        out["model"] = model
+    for key in ("input_tokens", "output_tokens"):
+        vals = [v for v in (_int(item.get(key)) for item in matching) if v is not None]
+        if vals:
+            out[key] = sum(vals)
+    costs = [v for v in (_money(item.get("cost_usd")) for item in matching) if v is not None]
+    if costs:
+        # Keep decimal notation within Talvan's 12-decimal numeric check (avoid float drift
+        # like 0.030000000000000002).
+        out["cost_usd"] = round(sum(costs), 10)
+    latencies = [v for v in (_int(item.get("latency_ms")) for item in matching) if v]
+    if latencies:
+        out["latency_ms"] = sum(latencies)
     return out
 
 
@@ -301,11 +422,13 @@ def note_for(switches: list[Switch], to_name: str = "") -> str:
 
 
 def report(*, ctx: Any, ledger: Any, asked: Optional[Model], latency_ms: Any = 0,
-           switches: Optional[list[Switch]] = None, to_name: Optional[str] = None) -> StepReport:
+           switches: Optional[list[Switch]] = None, to_name: Optional[str] = None,
+           prior_usage: Optional[list[dict]] = None) -> StepReport:
     """Everything the seat adds to a step, from the context, the ledger and the moves it made.
 
     ``to_name`` overrides the model the step says it moved to: a step that ends the run because
-    every model failed moved nowhere, so it names only what it left.
+    every model failed moved nowhere, so it names only what it left. ``prior_usage`` carries
+    usage dicts from earlier retry attempts on the same model so their spend is added up.
     """
     models = models_of(ctx)
     routes = ctx.get("routes") if isinstance(ctx, dict) else None
@@ -319,8 +442,10 @@ def report(*, ctx: Any, ledger: Any, asked: Optional[Model], latency_ms: Any = 0
         # so it says so rather than letting the step read as if the order had chosen it.
         moves.append(Switch(left=asked, reason=OWN_CHAIN))
     said = to_name if to_name is not None else (ran.name if ran is not None else raw)
+    current = usage_report(ledger, models, asked, latency_ms)
+    usage = sum_usage([*(prior_usage or []), current]) if prior_usage else current
     return StepReport(
-        usage=usage_report(ledger, models, asked, latency_ms),
+        usage=usage,
         route=route_report(routes, moves, ran, said),
         note=note_for(moves, said),
     )

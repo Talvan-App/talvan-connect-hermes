@@ -93,19 +93,25 @@ with open(counter_path, "w", encoding="utf-8") as fh:
 
 # A gateway that refuses one session source, so the seat's negotiation is exercised.
 fail_source = os.environ.get("TALVAN_FAKE_FAIL_SOURCE")
-if fail_source:
-    named = arg("--source")
-    if named == fail_source:
-        emit({"type": "result", "session_id": "", "exit_code": 1, "text": "",
-              "error": f"Gateway does not support source {named!r}"})
-        raise SystemExit(0)
+if fail_source and named_source == fail_source:
+    emit({"type": "result", "session_id": "", "exit_code": 1, "text": "",
+          "error": f"Gateway does not support source {named_source!r}"})
+    raise SystemExit(0)
+
+extra_stderr = os.environ.get("TALVAN_FAKE_STDERR")
+if extra_stderr:
+    print(extra_stderr, file=sys.stderr, flush=True)
 
 # A model the seat pinned that its provider will not serve: the turn ends with an error and the
 # ledger says the run failed, exactly as a throttled or out-of-credits provider does.
 fail_models = [m.strip() for m in (os.environ.get("TALVAN_FAKE_FAIL_MODELS") or "").split(",") if m.strip()]
 if asked_model and asked_model in fail_models:
+    fail_sleep = float(os.environ.get("TALVAN_FAKE_FAIL_SLEEP") or 0)
+    if fail_sleep:
+        time.sleep(fail_sleep)
     why = os.environ.get("TALVAN_FAKE_FAIL_REASON") or "HTTP 429: rate limit reached"
-    write_ledger(failed=True, failure=why)
+    ledger_failure = os.environ.get("TALVAN_FAKE_LEDGER_FAILURE") or why
+    write_ledger(failed=True, failure=ledger_failure)
     emit({"type": "result", "session_id": "local-fake", "exit_code": 1, "text": "", "error": why})
     raise SystemExit(1)
 

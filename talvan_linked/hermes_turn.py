@@ -192,10 +192,12 @@ def run_turn(prompt: str, settings: Settings, cancel: Optional[threading.Event] 
     seat's own settings decide.
     """
     wanted = (str(getattr(settings, "session_source", "") or "").strip() or DEFAULT_SOURCE)
+    deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
     last: Optional[TurnError] = None
     for source in [wanted, *[s for s in SOURCE_FALLBACKS if s != wanted]]:
+        left = max(0.0, deadline - time.monotonic()) if deadline is not None else None
         try:
-            return _run_once(prompt, settings, source, cancel=cancel, timeout=timeout, idle=idle,
+            return _run_once(prompt, settings, source, cancel=cancel, timeout=left, idle=idle,
                              first_event=first_event, progress=progress, model=model,
                              provider=provider)
         except TurnError as exc:
@@ -220,7 +222,7 @@ def _run_once(prompt: str, settings: Settings, source: str,
     ``progress`` is called with ``{elapsed_seconds, calls, files}`` as events arrive, for the
     heartbeat to carry to Talvan; it never raises into the turn.
     """
-    ceiling = float(timeout or settings.turn_timeout_seconds or DEFAULT_TIMEOUT)
+    ceiling = float(timeout if timeout is not None else (settings.turn_timeout_seconds or DEFAULT_TIMEOUT))
     quiet_for = float(idle if idle is not None else
                       (getattr(settings, "turn_idle_seconds", 0) or DEFAULT_IDLE))
     quiet_start = float(first_event if first_event is not None else
@@ -363,7 +365,7 @@ def _run_once(prompt: str, settings: Settings, source: str,
                 break
             now = time.time()
             if now - started > ceiling:
-                stopped = f"the Hermes turn was stopped at its {int(ceiling)}s ceiling"
+                stopped = f"the Hermes turn was stopped at its {max(1, round(ceiling))}s ceiling"
                 stop_kind = "ceiling"
                 break
             if now - last_event > (quiet_for if seen_event else quiet_start):
@@ -377,7 +379,8 @@ def _run_once(prompt: str, settings: Settings, source: str,
                 break
             if result is not None and result_at and time.time() - result_at > _RESULT_GRACE_S:
                 break  # the answer arrived; a lingering client is not worth waiting for
-            ready, _, _ = select.select([stdout_fd], [], [], 0.5)
+            wait = min(0.5, max(0.05, ceiling - (now - started)))
+            ready, _, _ = select.select([stdout_fd], [], [], wait)
             if not ready:
                 if proc.poll() is not None:
                     break

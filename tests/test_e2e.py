@@ -390,7 +390,133 @@ class TheOrderTalvanSends(SeatCase):
         step = self.mock.step_bodies()[0]
         self.assertIn("empty message", step["text"])
         self.assertEqual(step["usage"]["model"], "claude-opus")
+        self.assertEqual(step["usage"]["cost_usd"], 0.06, "all three retries on Opus are added up")
+        self.assertEqual(step["usage"]["input_tokens"], 360)
+        self.assertEqual(step["usage"]["output_tokens"], 120)
         self.assertNotIn("to", step["route"])
+
+    def test_retries_on_the_same_model_add_up_cost_and_tokens(self):
+        os.environ["TALVAN_FAKE_COST"] = "0.01"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash"]))
+        self.answers("", "```talvan\n{not json}\n```", "Fixed on the third try.")
+
+        self.seat().run_forever(once=True)
+
+        self.assertEqual(self.tried(), ["deepseek-flash", "deepseek-flash", "deepseek-flash"])
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["text"], "Fixed on the third try.")
+        self.assertEqual(step["usage"]["model"], "deepseek-flash")
+        self.assertEqual(step["usage"]["cost_usd"], 0.03)
+        self.assertEqual(step["usage"]["input_tokens"], 360)
+        self.assertEqual(step["usage"]["output_tokens"], 120)
+
+    def test_stderr_session_id_does_not_misclassify_model_failure(self):
+        os.environ["TALVAN_FAKE_STDERR"] = "Session id: 20261212_074503_4029"
+        os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash"
+        os.environ["TALVAN_FAKE_FAIL_REASON"] = "the socket closed"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash", "Opus"]))
+        self.answers("Fixed on Opus.")
+
+        self.seat().run_forever(once=True)
+
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["route"]["reason"], "error",
+                         "503/402 inside a session id on stderr must not mask the failure")
+
+    def test_ledger_failure_field_takes_precedence_over_stderr_noise(self):
+        os.environ["TALVAN_FAKE_STDERR"] = "Session id: 20261212_074503\nHTTP 429: transient"
+        os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash"
+        os.environ["TALVAN_FAKE_FAIL_REASON"] = "failed"
+        os.environ["TALVAN_FAKE_LEDGER_FAILURE"] = "HTTP 402: out of funds"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash", "Opus"]))
+        self.answers("Fixed on Opus.")
+
+        self.seat().run_forever(once=True)
+
+        step = self.mock.step_bodies()[0]
+        self.assertEqual(step["route"]["reason"], "out_of_credits")
+
+    def test_one_time_limit_bounds_the_whole_step_across_models(self):
+        os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash"
+        os.environ["TALVAN_FAKE_FAIL_SLEEP"] = "1.2"
+        os.environ["TALVAN_FAKE_FAIL_REASON"] = "HTTP 429: rate limit reached"
+        os.environ["TALVAN_FAKE_SLEEP"] = "5"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash", "Opus"]))
+        self.answers("never arrives")
+
+        started = time.time()
+        self.seat(turn_timeout_seconds=2, turn_idle_seconds=30,
+                  turn_first_event_seconds=30).run_forever(once=True)
+        elapsed = time.time() - started
+
+        self.assertLess(elapsed, 3.5, "the second model shares the step's single time limit")
+        error = self.mock.ended_bodies[-1].get("error") or ""
+        self.assertIn("DeepSeek Flash stopped (not available).", error)
+        self.assertIn("ceiling", error)
+
+    def test_stopping_a_later_model_keeps_earlier_switches_on_the_step(self):
+        os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash"
+        os.environ["TALVAN_FAKE_FAIL_SLEEP"] = "0.5"
+        os.environ["TALVAN_FAKE_FAIL_REASON"] = "HTTP 429: rate limit reached"
+        os.environ["TALVAN_FAKE_CHUNKS"] = "2"
+        os.environ["TALVAN_FAKE_CHUNK_SLEEP"] = "3"
+        self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash", "Opus"]))
+        self.answers("First half from Opus.")
+
+        self.seat(turn_timeout_seconds=2, turn_idle_seconds=30,
+                  turn_first_event_seconds=30).run_forever(once=True)
+
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1)
+        self.assertIn("First half", steps[0]["text"])
+        self.assertEqual(steps[0]["route"]["from"], "DeepSeek Flash")
+        self.assertEqual(steps[0]["route"]["to"], "Opus")
+        self.assertEqual(steps[0]["route"]["reason"], "unavailable")
+
+    def test_think_exposes_answer_attributes_and_preserves_switches_on_cancel(self):
+        import threading
+        from talvan_linked.supervisor import OrderExhausted
+
+        self.mock.queue_session("Direct think", models=self.MODELS,
+                                routes=self.routes(["DeepSeek Flash", "Opus"]))
+        self.answers("Direct reply.")
+        seat = self.seat()
+        ctx = self.mock.context_payload()
+        turn = seat.think("agr_test", ctx)
+        self.assertEqual(turn.text, "Direct reply.")
+        self.assertEqual(turn.calls, [])
+
+        # Model 1 fails, then cancel fires while Model 2 is running: earlier switches stay on the error.
+        os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash"
+        os.environ["TALVAN_FAKE_FAIL_REASON"] = "HTTP 402: insufficient credits"
+        os.environ["TALVAN_FAKE_SLEEP"] = "5"
+        cancel = threading.Event()
+
+        class _FakeHB:
+            cancel_event = cancel
+            def set_progress(self, _):
+                pass
+
+        def _trip_cancel():
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if len(self.tried()) >= 3:  # 1 from direct reply + 1 failed + 1 started Opus
+                    cancel.set()
+                    return
+                time.sleep(0.05)
+
+        t = threading.Thread(target=_trip_cancel, daemon=True)
+        t.start()
+        with self.assertRaises(OrderExhausted) as raised:
+            seat.think("agr_test", ctx, heartbeat=_FakeHB())  # type: ignore[arg-type]
+        t.join(timeout=2)
+        self.assertEqual(raised.exception.report.route["from"], "DeepSeek Flash")
+        self.assertEqual(raised.exception.report.route["reason"], "out_of_credits")
 
     def test_a_server_that_sends_no_order_leaves_the_seat_on_its_own_model(self):
         self.mock.queue_session("Fix the failing import in ENG-412")

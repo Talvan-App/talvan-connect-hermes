@@ -6,6 +6,7 @@ same behaviour through a real wake; this file pins the words and the shapes.
 
 import os
 import sys
+import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -55,6 +56,14 @@ class TheOrder(unittest.TestCase):
         order = thinking.order_of(ctx(["Opus", "claude-opus"]))
         self.assertEqual([m.label for m in order], ["Opus"])
 
+    def test_order_is_capped_at_max_models(self):
+        many = [{"label": f"Model {i}", "provider": "p", "model": f"m-{i}", "tier": "low", "cost": 1}
+                for i in range(thinking.MAX_MODELS + 10)]
+        payload = {"models": many, "routes": {"order": [m["label"] for m in many]}}
+        order = thinking.order_of(payload)
+        self.assertEqual(len(order), thinking.MAX_MODELS)
+        self.assertEqual([m.model for m in order], [f"m-{i}" for i in range(thinking.MAX_MODELS)])
+
 
 class TheReason(unittest.TestCase):
     def test_the_codes_talvan_reads(self):
@@ -68,6 +77,75 @@ class TheReason(unittest.TestCase):
         self.assertEqual(thinking.reason_for("connection refused"), "unavailable")
         self.assertEqual(thinking.reason_for("the socket closed"), "error")
         self.assertEqual(thinking.reason_for(""), "error")
+
+    def test_session_ids_and_byte_counts_are_not_read_as_error_codes(self):
+        self.assertEqual(thinking.reason_for("Session id: 20261212_074503_4029\nthe turn failed"),
+                         "error")
+        self.assertEqual(thinking.reason_for("Session id: 20261212_074503_401\nthe socket closed"),
+                         "error")
+        self.assertEqual(thinking.reason_for("failed after 4029 bytes"), "error")
+        self.assertEqual(thinking.reason_for("connection reset after 4029 bytes"), "unavailable")
+        self.assertEqual(
+            thinking.reason_for("Session id: 20261212_074402_503\nHTTP 429: rate limit reached"),
+            "unavailable",
+        )
+
+    def test_auth_outranks_quota_matching_hermes_classifier(self):
+        self.assertEqual(
+            thinking.reason_for("HTTP 401: key is invalid, blocked or out of funds"),
+            "refused",
+        )
+
+    def test_ledger_failure_field_takes_precedence_over_stderr(self):
+        self.assertEqual(
+            thinking.reason_for("Session id: 20261212_074503\nHTTP 429: rate limit",
+                                ledger={"failure": "HTTP 402: out of funds"}),
+            "out_of_credits",
+        )
+        self.assertEqual(
+            thinking.reason_for("HTTP 429: rate limit",
+                                ledger={"failure": "context length exceeded"}),
+            "error",
+            "a classified ledger failure must not fall through to noisy stderr",
+        )
+
+    def test_uses_hermes_failure_reasons_when_available(self):
+        seen: list[str] = []
+        bots_pkg = types.ModuleType("bots")
+        mod = types.ModuleType("bots.failure_reasons")
+
+        def fake_classify(text: str) -> str:
+            seen.append(text)
+            return {
+                "a": "provider_auth_or_access",
+                "b": "provider_quota_limit",
+                "c": "provider_rate_limit",
+                "d": "provider_server_error",
+                "e": "model_unavailable",
+                "f": "missing_config",
+                "g": "context_overflow",
+            }.get(text, "unknown")
+
+        mod.classify_agent_error = fake_classify  # type: ignore[attr-defined]
+        bots_pkg.failure_reasons = mod  # type: ignore[attr-defined]
+        saved = {k: sys.modules.get(k) for k in ("bots", "bots.failure_reasons")}
+        sys.modules["bots"] = bots_pkg
+        sys.modules["bots.failure_reasons"] = mod
+        try:
+            self.assertEqual(thinking.reason_for("a"), "refused")
+            self.assertEqual(thinking.reason_for("b"), "out_of_credits")
+            self.assertEqual(thinking.reason_for("c"), "unavailable")
+            self.assertEqual(thinking.reason_for("d"), "unavailable")
+            self.assertEqual(thinking.reason_for("e"), "unavailable")
+            self.assertEqual(thinking.reason_for("f"), "unavailable")
+            self.assertEqual(thinking.reason_for("g"), "error")
+            self.assertEqual(seen, ["a", "b", "c", "d", "e", "f", "g"])
+        finally:
+            for k, old in saved.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
 
     def test_a_rate_limit_is_never_the_monthly_limit(self):
         # On the job page `limit` reads "the monthly limit for strong models was reached", so a
@@ -111,6 +189,38 @@ class TheUsageReport(unittest.TestCase):
                                  asked=order[0])
         self.assertEqual(report.usage["model"], "deepseek-flash")
         self.assertEqual(report.route, {}, "provider/model spelling is the same model, not a switch")
+
+    def test_sum_usage_adds_tokens_cost_and_latency_across_same_model_retries(self):
+        first = thinking.usage_report(ledger(cost=0.01), thinking.models_of(ctx()), None, 400)
+        second = thinking.usage_report(ledger(cost=0.02), thinking.models_of(ctx()), None, 600)
+        total = thinking.sum_usage([first, second])
+        self.assertEqual(total, {
+            "model": "deepseek-flash",
+            "input_tokens": 2400,
+            "output_tokens": 600,
+            "cost_usd": 0.03,
+            "latency_ms": 1000,
+        })
+
+    def test_sum_usage_skips_other_models_and_keeps_unknown_costs_unreported(self):
+        models = thinking.models_of(ctx())
+        u_unknown = thinking.usage_report({**ledger(cost=0.0), "cost_status": "unknown"}, models)
+        self.assertNotIn("cost_usd", thinking.sum_usage([u_unknown, u_unknown]))
+        u_low = thinking.usage_report(ledger(model="deepseek-flash", cost=0.02), models, None, 100)
+        u_strong = thinking.usage_report(ledger(model="claude-opus", cost=1.2), models, None, 200)
+        self.assertEqual(thinking.sum_usage([u_low, u_strong]), u_strong,
+                         "spend from another serving model must not land on the strong model")
+
+    def test_report_adds_prior_usage_from_same_model_retries(self):
+        c = ctx(["DeepSeek Flash"])
+        order = thinking.order_of(c)
+        prior = [thinking.usage_report(ledger(cost=0.01), thinking.models_of(c), order[0], 300)]
+        report = thinking.report(ctx=c, ledger=ledger(cost=0.02), asked=order[0],
+                                 latency_ms=500, prior_usage=prior)
+        self.assertEqual(report.usage["cost_usd"], 0.03)
+        self.assertEqual(report.usage["input_tokens"], 2400)
+        self.assertEqual(report.usage["output_tokens"], 600)
+        self.assertEqual(report.usage["latency_ms"], 800)
 
 
 class TheRouteReport(unittest.TestCase):
