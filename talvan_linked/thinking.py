@@ -85,7 +85,7 @@ _EXTRA_REASON_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
         (r"refusing this startup model override|\bunauthorized\b|\bforbidden\b"
          r"|content[ _]policy|permission denied", "refused"),
         (r"out of credits|insufficient credits|insufficient funds|payment required"
-         r"|billing hard limit", "out_of_credits"),
+         r"|billing hard limit|usage[ _-]?limit|spending[ _-]?limit|\d+-hour\s+limit", "out_of_credits"),
         (rf"{_STATUS}404\b|no such model|unknown model|too many requests"
          r"|service unavailable|temporarily unavailable"
          r"|connection refused|connection reset|timed out|\btimeout\b", "unavailable"),
@@ -290,6 +290,135 @@ def reason_for(*texts: Any, ledger: Any = None) -> str:
         if hit is not None:
             return hit
     return "error"
+
+
+# Maximum length of a zero-call message we inspect as a possible provider refusal. Real provider
+# errors are short (1-6 lines, 40-1000 chars); long prose is an answer, never a raw refusal.
+_MAX_PROVIDER_ERROR_LEN = 2000
+
+# Leading emoji/symbol noise Hermes or a gateway may prepend to an error line.
+_LEADING_NOISE_RE = re.compile(r"^[\s⚠️❌🚫❗🔴*#>\-–—:]+")
+
+# Unambiguous provider refusal phrases (e.g. Anthropic/OpenAI/Claude 5-hour usage limit or quota
+# exhaustion) returned as plain text instead of a structured error.
+_PROVIDER_REFUSAL_RE = re.compile(
+    r"\byou(?:'ve| have)\s+(?:hit|reached|exceeded)\s+(?:your\s+)?(?:\d+-hour\s+)?"
+    r"(?:usage|quota|rate|spending|billing|credit|token|daily|weekly|monthly)\s+limit\b"
+    r"|^(?:(?:claude|anthropic|openai|gemini|codex|provider|model|api)\s+)?"
+    r"(?:\d+-hour\s+)?(?:usage|quota|rate|spending|billing)\s+limit\s+(?:reached|exceeded|hit)\b"
+    r"|\b(?:your\s+)?(?:usage\s+)?limit\s+(?:will\s+)?resets?\s+(?:at|in)\b"
+    r"|\byou\s+exceeded\s+your\s+current\s+quota\b"
+    r"|\b(?:insufficient_quota|credit\s+balance\s+is\s+too\s+low|billing\s+hard\s+limit)\b"
+    r"|\ball\s+fallback\s+providers?\s+failed\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# Error-shaped first line from a provider SDK, HTTP client, or Hermes error formatter.
+_ERROR_ENVELOPE_RE = re.compile(
+    r"^(?:error(?:\s+code)?\s*[:\-\[]"
+    r"|api\s+error\b"
+    r"|provider\s+error\b"
+    r"|llm\s+(?:call\s+)?(?:error|failed)\b"
+    r"|model\s+(?:call\s+)?(?:error|failed)\b"
+    r"|http\s+[45]\d\d\b"
+    r"|status(?:\s+code)?\s*:?\s*[45]\d\d\b"
+    r"|request\s+failed\b"
+    r"|provider\s+returned\s+(?:an?\s+)?error\b"
+    r"|error\s+calling\s+(?:the\s+)?(?:model|provider|api)\b"
+    r"|could\s+not\s+(?:reach|call|contact)\s+(?:the\s+)?(?:model|provider|api)\b"
+    r"|sorry,?\s+i\s+(?:encountered|hit)\s+an?\s+(?:error|rate\s+limit|usage\s+limit)\b"
+    r"|an?\s+(?:api|provider|model)\s+error\s+occurred\b"
+    r"|rate[ _]limit(?:_error)?\s*(?:reached|exceeded|:)"
+    r"|overloaded_error\b"
+    r"|api\s+is\s+(?:currently\s+)?overloaded\b"
+    r"|authentication_error\b"
+    r"|invalid[ _]api[ _]key\b"
+    r"|service\s+(?:temporarily\s+)?unavailable\b"
+    r"|too\s+many\s+requests\b"
+    r"|quota\s+exceeded\b)",
+    re.IGNORECASE,
+)
+
+# Provider/API signal words that distinguish a real provider error envelope from a generic
+# "Error: ..." example a model might quote in prose.
+_PROVIDER_SIGNAL_RE = re.compile(
+    r"\b(?:provider|model|llm|api|quota|usage\s+limit|rate[ _]limit|too\s+many\s+requests"
+    r"|overloaded|unavailable|fallback|authentication|unauthorized|forbidden|api[ _]key"
+    r"|credits|billing|401|402|403|429|500|502|503|529)\b",
+    re.IGNORECASE,
+)
+
+
+def _first_line(value: Any, limit: int = 240) -> str:
+    text = _text(value)
+    if not text:
+        return ""
+    for line in text.splitlines():
+        clean = _LEADING_NOISE_RE.sub("", line).strip()
+        if clean:
+            return clean[:limit]
+    return ""
+
+
+def _json_error_line(text: str) -> str:
+    """Extract a one-line message from a raw JSON error payload, or ``""``."""
+    import json
+
+    if not text.startswith("{"):
+        return ""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    if "error" not in data and data.get("type") != "error":
+        return ""
+    err = data.get("error")
+    if isinstance(err, dict):
+        msg = _first_line(err.get("message") or err.get("detail") or err.get("type") or err.get("code"))
+        if msg:
+            return msg
+    elif isinstance(err, str) and err.strip():
+        return _first_line(err)
+    return _first_line(data.get("message") or data.get("detail") or text)
+
+
+def provider_error(text: Any, *, calls: int = 0, error: Any = "", ledger: Any = None) -> str:
+    """One-line plain reason when a turn failed on the model or its provider (ENG-109), else ``""``.
+
+    Checks the usage ledger first, then the stream ``error`` field, then a zero-call message
+    that is itself a provider refusal (usage limit, rate limit, overload, auth or raw API error).
+    A turn that made tool calls, or an ordinary prose answer that merely mentions ``429`` or
+    ``usage limit``, returns ``""``.
+    """
+    if isinstance(ledger, dict):
+        failure = _first_line(ledger.get("failure"))
+        if failure:
+            return failure
+        if ledger.get("failed") is True:
+            return _first_line(error) or _first_line(text) or "the model could not answer this turn"
+    err_line = _first_line(error)
+    if err_line:
+        return err_line
+    if calls and int(calls) > 0:
+        return ""
+    said = _text(text)
+    if not said or len(said) > _MAX_PROVIDER_ERROR_LEN:
+        return ""
+    json_line = _json_error_line(said)
+    if json_line:
+        return json_line
+    head = _first_line(said)
+    if not head:
+        return ""
+    if _PROVIDER_REFUSAL_RE.search(said):
+        return head
+    if _ERROR_ENVELOPE_RE.match(head) and (
+        _classify_text(said) is not None or _PROVIDER_SIGNAL_RE.search(said)
+    ):
+        return head
+    return ""
 
 
 def answered_by(ledger: Any, models: list[Model], asked: Optional[Model]) -> Optional[Model]:

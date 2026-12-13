@@ -24,6 +24,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from . import thinking
 from .config import Settings
 
 log = logging.getLogger("talvan-linked-seat")
@@ -82,6 +83,8 @@ class TurnResult:
     error: str = ""
     stderr: str = ""
     events: int = 0
+    # Hermes tool calls observed during this turn (stream `tool_use` events).
+    calls: int = 0
     # Hermes' ``--usage-file`` ledger for this turn: the model that actually served it, its
     # tokens and its estimated cost. Empty when Hermes wrote none.
     usage: dict = field(default_factory=dict)
@@ -427,18 +430,32 @@ def _run_once(prompt: str, settings: Settings, source: str,
                         code=proc.returncode, partial="".join(text_parts).strip(),
                         kind="no_result", usage=ledger)
     text = str(result.get("text") or "".join(text_parts) or "").strip()
-    if result.get("error") and not text:
-        raise TurnError(f"the Hermes turn failed: {result['error']}", stderr=stderr,
-                        code=result.get("exit_code") or proc.returncode, kind="failed",
-                        usage=ledger)
+    raw_error = str(result.get("error") or "").strip()
+    exit_code = int(result.get("exit_code") or proc.returncode or 0)
+    if raw_error:
+        partial = text if (calls > 0 and not thinking.provider_error(text, calls=0)) else ""
+        raise TurnError(f"the Hermes turn failed: {raw_error}", stderr=stderr,
+                        code=exit_code, partial=partial, kind="failed", usage=ledger)
+    # A turn that failed on the model or its provider (a usage limit, rate limit, or raw API
+    # refusal) is never an answer (ENG-109), even when Hermes exited 0 and put the refusal in
+    # `text` instead of `error`.
+    provider_why = thinking.provider_error(text, calls=calls, error=raw_error, ledger=ledger)
+    if provider_why:
+        raise TurnError(f"the model could not answer this turn: {provider_why}", stderr=stderr,
+                        code=exit_code, partial="", kind="failed", usage=ledger)
+    if exit_code != 0 and calls == 0:
+        why = (text.splitlines()[0][:240] if text else f"exit code {exit_code}")
+        raise TurnError(f"the Hermes turn failed: {why}", stderr=stderr,
+                        code=exit_code, partial="", kind="failed", usage=ledger)
     return TurnResult(
         text=text,
         session_id=str(result.get("session_id") or ""),
-        exit_code=int(result.get("exit_code") or 0),
+        exit_code=exit_code,
         duration_ms=int(result.get("duration_ms") or (time.time() - started) * 1000),
-        error=str(result.get("error") or ""),
+        error=raw_error,
         stderr=stderr,
         events=events,
+        calls=calls,
         usage=ledger,
         asked_model=str(model or settings.model or ""),
     )

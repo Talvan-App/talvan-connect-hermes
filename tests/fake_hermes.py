@@ -164,9 +164,14 @@ if chunks > 0:
 else:
     emit({"type": "text", "text": answer})
 
-emit({"type": "result", "session_id": "local-fake", "exit_code": 0, "text": answer,
-      "tokens": {"input": 1, "output": 1, "total": 2}, "duration_ms": 1})
-write_ledger()
+result_error = os.environ.get("TALVAN_FAKE_RESULT_ERROR") or ""
+result_payload = {"type": "result", "session_id": "local-fake", "exit_code": 0, "text": answer,
+                  "tokens": {"input": 1, "output": 1, "total": 2}, "duration_ms": 1}
+if result_error:
+    result_payload["error"] = result_error
+emit(result_payload)
+if not os.environ.get("TALVAN_FAKE_NO_LEDGER"):
+    write_ledger()
 
 times_path = os.environ.get("TALVAN_FAKE_TIMES")
 if times_path:

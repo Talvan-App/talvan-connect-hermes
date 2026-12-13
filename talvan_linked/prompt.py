@@ -14,6 +14,7 @@ turn did the work itself, so its answer is the last word.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -340,3 +341,100 @@ def parse_answer(raw: str) -> Answer:
     if len(text) > TEXT_MAX:
         text = text[:TEXT_MAX].rstrip() + " …"
     return Answer(text=text, calls=calls, had_block=True)
+
+
+# Paths to local brief files referenced in a wake's prompt or transcript (e.g.
+# `~/.hermes/drafts/talvan/auto-audit-20261213-0556.md`). Capped in size so a stray path never
+# reads a large file.
+_BRIEF_PATH_RE = re.compile(r"(?:~|/)[^\s'\"`<>()\[\]{},;:]+\.(?:md|txt|json|yaml|yml)\b")
+_TALVAN_TOOL_RE = re.compile(
+    r"\b(?:tracker|chat|crm|support|drive|docs|atlas)_[a-z][a-z0-9_]+\b"
+)
+_EXPLICIT_FINISH_RE = re.compile(r'(?:`finish`|"name"\s*:\s*"finish"|\bfinish\s*\()')
+_TRANSCRIPT_CALLED_RE = re.compile(r"\bYOU CALLED\s+([a-z][a-z0-9_]*)\(")
+_MAX_BRIEF_BYTES = 128 * 1024
+
+
+def _brief_file_tools(text: str, known_snake: set[str]) -> list[str]:
+    """Talvan tool names explicitly expected by a brief file, in order of appearance."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(name: str) -> None:
+        if name and name not in seen:
+            seen.add(name)
+            found.append(name)
+
+    for match in _TALVAN_TOOL_RE.finditer(text):
+        add(match.group(0))
+    for name in sorted(known_snake):
+        if name not in seen and re.search(rf"\b{re.escape(name)}\b", text):
+            add(name)
+    # Single-word `finish` is also ordinary English; only count it when formatted as a tool call
+    # (backticks, JSON call object, or call syntax) or paired with other Talvan tool names.
+    if _EXPLICIT_FINISH_RE.search(text):
+        add("finish")
+    return found
+
+
+def expected_calls(ctx: dict, called: Optional[set[str]] = None) -> list[str]:
+    """Talvan tool calls this wake's brief still expects that have not been made yet (ENG-109).
+
+    Checks two unambiguous sources so ordinary prose answers are never affected:
+    1. A review job (``session.origin.review_round``) expects ``tracker_review_verdict``.
+    2. A local brief file named in the task/context/transcript (such as a multi-step audit draft)
+       that lists Talvan tool calls (``tracker_*``, ``chat_*``, ``finish``, or snake_case tools
+       offered in ``ctx["tools"]``).
+    """
+    session = ctx.get("session") or {}
+    origin = session.get("origin") if isinstance(session.get("origin"), dict) else {}
+    transcript = str(ctx.get("transcript") or "")
+
+    already: set[str] = set(called or ())
+    already.update(_TRANSCRIPT_CALLED_RE.findall(transcript))
+
+    known_snake: set[str] = set()
+    for tool in ctx.get("tools") or []:
+        if isinstance(tool, dict):
+            name = str(tool.get("name") or "").strip()
+            if "_" in name:
+                known_snake.add(name)
+
+    wanted: list[str] = []
+    seen: set[str] = set()
+
+    def expect(name: str) -> None:
+        if name and name not in seen:
+            seen.add(name)
+            wanted.append(name)
+
+    if origin.get("review_round"):
+        expect("tracker_review_verdict")
+
+    # Scan the task title, seat context and transcript for local brief files on disk.
+    haystack = "\n".join(
+        part for part in (
+            str(session.get("title") or ""),
+            str(ctx.get("context") or ""),
+            transcript,
+        ) if part
+    )
+    checked_paths: set[str] = set()
+    for match in _BRIEF_PATH_RE.finditer(haystack):
+        raw_path = match.group(0)
+        expanded = os.path.expanduser(raw_path)
+        if expanded in checked_paths:
+            continue
+        checked_paths.add(expanded)
+        try:
+            st = os.stat(expanded)
+            if not os.path.isfile(expanded) or st.st_size > _MAX_BRIEF_BYTES:
+                continue
+            with open(expanded, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+        except OSError:
+            continue
+        for name in _brief_file_tools(content, known_snake):
+            expect(name)
+
+    return [name for name in wanted if name not in already]
