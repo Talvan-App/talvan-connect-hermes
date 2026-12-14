@@ -22,6 +22,14 @@ DEFAULTS: dict[str, Any] = {
     "turn_idle_seconds": 180,
     "turn_first_event_seconds": 600,
     "max_steps_per_wake": 12,
+    # How long a run in flight gets to finish its step when the seat is asked to stop: a
+    # launchd restart, `hermes talvan restart`, an update to its own code. launchd kills the
+    # job at ExitTimeOut (30 s), so this must stay under it. A run still working after this
+    # is cancelled and ended with a plain reason, never closed as if it had answered (ENG-105).
+    "stop_grace_seconds": 20,
+    # How often the seat looks at its own plugin tree for a change on disk, so an update that
+    # lands mid-ask is applied when the run ends instead of killing it (ENG-105).
+    "update_check_seconds": 5,
     # How many runs this seat drives at once. Each slot holds its own long-poll and its own
     # heartbeat, so a long turn in one slot never delays a claim in another. 1 is a serial seat;
     # the cap keeps one machine from claiming more work than it can think about.
@@ -73,6 +81,8 @@ ENV_OVERRIDES = {
     "turn_idle_seconds": "TALVAN_TURN_IDLE",
     "turn_first_event_seconds": "TALVAN_TURN_FIRST_EVENT",
     "max_steps_per_wake": "TALVAN_MAX_STEPS",
+    "stop_grace_seconds": "TALVAN_STOP_GRACE",
+    "update_check_seconds": "TALVAN_UPDATE_CHECK_SECONDS",
     "concurrency": "TALVAN_CONCURRENCY",
     "model": "TALVAN_TURN_MODEL",
     "provider": "TALVAN_TURN_PROVIDER",
@@ -91,7 +101,8 @@ ENV_OVERRIDES = {
 }
 
 _INT_KEYS = ("wait_seconds", "heartbeat_seconds", "turn_timeout_seconds",
-             "turn_idle_seconds", "turn_first_event_seconds", "max_steps_per_wake")
+             "turn_idle_seconds", "turn_first_event_seconds", "max_steps_per_wake",
+             "stop_grace_seconds", "update_check_seconds")
 _BOOL_KEYS = ("personal_agent",)
 
 
@@ -110,6 +121,8 @@ class Settings:
     turn_idle_seconds: int = 180
     turn_first_event_seconds: int = 600
     max_steps_per_wake: int = 12
+    stop_grace_seconds: int = 20
+    update_check_seconds: int = 5
     concurrency: int = 4
     model: str = ""
     provider: str = ""
@@ -136,6 +149,10 @@ class Settings:
         self.turn_idle_seconds = max(10, int(self.turn_idle_seconds or 180))
         self.turn_first_event_seconds = max(30, int(self.turn_first_event_seconds or 600))
         self.max_steps_per_wake = max(1, int(self.max_steps_per_wake or 12))
+        # launchd's ExitTimeOut is 30 s: a grace longer than 25 s is a promise nobody keeps.
+        grace = 20 if self.stop_grace_seconds is None else int(self.stop_grace_seconds)
+        self.stop_grace_seconds = max(0, min(25, grace))
+        self.update_check_seconds = max(1, int(self.update_check_seconds or 5))
         self.concurrency = max(1, min(32, int(self.concurrency or 4)))
         self.model = str(self.model or "").strip()
         self.provider = str(self.provider or "").strip()

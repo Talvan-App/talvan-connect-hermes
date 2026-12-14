@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.4 — 2026-12-14
+
+A plugin update no longer stops the seat mid-ask, and a stopped seat reads as
+stopped (ENG-105).
+
+- An update that lands while a run is working waits. The seat records it, keeps
+  driving on the code it loaded, and only when the run has ended does it restart
+  onto the new files — itself, in the same process, so nothing has to start it.
+  If the restart cannot happen it exits 75, which the boot agent's KeepAlive
+  restarts.
+- A stop (a signal, `hermes talvan restart`, an update) gives the run in flight up
+  to `stop_grace_seconds` (20) to land the step it is on, instead of cancelling it
+  the moment the signal arrives. A run that still cannot finish is given back with
+  a plain reason; it is never closed as if it had answered.
+- `state` reads `stopped`, never `idle`, whenever the process is down, with
+  `stopped_at` and `stop_reason`. The status line says `Stopped at 21:22 on 11 Dec:
+  signal 15.` instead of `Last state: idle`. A seat started by hand logs that
+  nothing will start it again.
+- `hermes talvan status` and `doctor` show `Update waiting` while an update is
+  pending. New settings: `stop_grace_seconds`, `update_check_seconds`.
+
+What to do: update. A seat already running keeps its old code until it restarts,
+so this release only takes effect from the next start — after it, the next update
+applies itself.
+
 ## 0.7.3 — 2026-12-14
 
 A wake that arrives while the seat is stopping is given back, not started.

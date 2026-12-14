@@ -162,7 +162,7 @@ def handle(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------- status
 
 def _status(as_json: bool = False, verbose: bool = False) -> int:
-    data = supervisor.read_status()
+    data = supervisor.effective_status()
     settings = load_settings()
     pending = len(supervisor.list_pending())
     drafts = len(list((supervisor.data_dir() / "drafts").glob("*.md")))
@@ -718,10 +718,13 @@ def diagnose(turn_check: bool = False) -> dict:
                                   stderr="\n".join((exc.stderr or "").splitlines()[-8:]))
             report["problems"] += 1
 
-    status = supervisor.read_status()
+    status = supervisor.effective_status()
     alive = supervisor.pid_alive(status.get("pid"))
     report["supervisor"] = {"running": bool(alive), "pid": status.get("pid"),
                             "state": status.get("state", "never started"),
+                            "stopped_at": status.get("stopped_at"),
+                            "stop_reason": status.get("stop_reason"),
+                            "update_pending": status.get("update_pending"),
                             "version": status.get("version"),
                             "concurrency": status.get("concurrency"),
                             "active": status.get("active") or []}
@@ -780,7 +783,15 @@ def _doctor(turn_check: bool = False, as_json: bool = False) -> int:
     print(f"Supervisor      {'running, pid ' + str(sup.get('pid')) if sup.get('running') else 'not running'}"
           f" (state {sup.get('state')})")
     if not sup.get("running"):
+        stopped = guide.when(sup.get("stopped_at"))
+        reason = sup.get("stop_reason")
+        if stopped and reason:
+            print(f"                Stopped {stopped}: {reason}")
+        elif stopped:
+            print(f"                Stopped {stopped}")
         print("                Fix: hermes talvan start")
+    elif sup.get("update_pending"):
+        print("                An update is on disk; it is applied when the run in flight ends")
     b = report["boot"]
     print(f"Boot agent      {b['state']}, loaded={b['loaded']}, pid={b['pid']}"
           + ("" if b["installed"] else "  (plist not installed)"))
