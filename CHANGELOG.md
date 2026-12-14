@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.2 — 2026-12-14
+
+A seat runs the model order Talvan sends, instead of one model from a settings
+file (ENG-106).
+
+- Every wake carries the agent's model order. The seat now reads it and runs
+  down that chain, so a model that refuses or runs out of usage hands the turn
+  to the next one instead of ending the run.
+- A step reports which model answered, the tokens it used and what it cost.
+  When the model switched mid-run, the step names the model that failed and
+  why.
+- A step no model could run now fails, with a plain reason in words, rather
+  than being posted as an empty answer.
+- The seat still starts on the model in its own settings when a wake carries no
+  order, so an older Talvan keeps working.
+
+What to do: update, then restart the seat when it is idle. A running seat keeps
+the code it started with. This release is what lets one provider hitting its
+usage limit stop ending runs as answered.
+
 ## 0.7.1 — 2026-12-11
 
 0.7.0 broke `hermes talvan`; this fixes it.
