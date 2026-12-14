@@ -1375,6 +1375,17 @@ class Seat:
                     self._slots.release()
                     log.warning("a wake without a run; ignoring")
                     continue
+                if self.stop_event.is_set():
+                    # The stop came while this long-poll was in flight, and the poll
+                    # answered with a wake anyway. A turn started now could never
+                    # post: the process that posts is on its way out. Seen
+                    # 2026-12-14 15:48:54-57: `signal 15`, then `claimed agr_…`,
+                    # then `talvan seat stopped`; the turn ran for nothing and the
+                    # run sat open until it was closed by hand. Give it back at once
+                    # with a plain reason, so the next start claims it.
+                    self._slots.release()
+                    self._put_back(run)
+                    continue
                 log.info("claimed %s: %s", run, task[:200])
                 self.status.clear_error()
                 self._spawn(run)  # the slot passes to the run's thread
@@ -1389,6 +1400,20 @@ class Seat:
                 self.status.set(state="stopped", run=None)
             log.info("talvan seat stopped")
         return 0
+
+    def _put_back(self, run: str) -> None:
+        """End a run claimed by a supervisor that is stopping, with a plain reason.
+
+        The run has a lease and no turn; without this it stays open until the
+        lease lapses and someone closes it. With the reason the session is queued
+        again and the next start claims it.
+        """
+        log.info("put back %s: the seat is stopping", run)
+        try:
+            self.client.end(run, error="The seat was stopping when this run arrived, "  # type: ignore[union-attr]
+                                       "so it was put back for the next start.")
+        except TalvanError as exc:
+            log.warning("could not put back %s: %s", run, _error_line(exc))
 
     def _run_once(self) -> int:
         """`--once`: drive what a previous process left open, then claim at most one wake."""
@@ -1434,6 +1459,10 @@ class Seat:
             run = str((wake.get("run") or {}).get("id") or "")
             if not run:
                 self._slots.release()
+                return 0
+            if self.stop_event.is_set():
+                self._slots.release()
+                self._put_back(run)
                 return 0
             task = str((wake.get("wake") or {}).get("task") or "")
             log.info("claimed %s: %s", run, task[:200])
