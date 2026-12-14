@@ -676,15 +676,13 @@ def _restart_argv() -> list[str]:
     if not argv:
         return [sys.executable]
     first = argv[0]
-    if first in ("-c", "-m", "-"):
+    if first in ("-c", "-"):
         launcher = shutil.which("hermes")
         if launcher:
             return [launcher, *argv[1:]]
-        if first == "-m":
-            # `python -m module args` is still a real command.
-            return [sys.executable, *argv]
         # `-c` and `-` carry their program text in the argument, and it is not in argv: Python
         # run with either word is a syntax error, not a seat. What follows is the command.
+        # (`python -m` never reaches here: it puts the module's path in argv[0].)
         return [sys.executable, *argv[1:]]
     if first.endswith(".py"):
         return [sys.executable, *argv]
@@ -788,7 +786,9 @@ class Seat:
         self.concurrency = max(1, min(32, int(self.settings.concurrency or 4)))
         self._slots = threading.Semaphore(self.concurrency)
         self._threads: dict[str, threading.Thread] = {}
-        self._threads_lock = threading.Lock()
+        # Re-entrant: a signal handler runs in the main thread and arms the stop under this
+        # same lock, and the main thread may already hold it when the signal lands (ENG-105).
+        self._threads_lock = threading.RLock()
         self._heartbeats: set[Heartbeat] = set()
         self._heartbeats_lock = threading.Lock()
         self._lock_file = None
@@ -799,6 +799,9 @@ class Seat:
         # The update this process has committed to come back on. Only the poll loop's own
         # thread execs it, and only if nothing has asked the seat to stop since (ENG-105).
         self._restart_onto: Optional[dict] = None
+        # The signal that asked this process to stop, if any. A stop outranks an update, and
+        # the signal handler records it under the same lock that arms the restart (ENG-105).
+        self._stop_signal: Optional[int] = None
         self._watcher: Optional[update_mod.UpdateWatcher] = None
 
     # -- live runs --------------------------------------------------------
@@ -1354,19 +1357,48 @@ class Seat:
                 self._end_stopped(run, self._stopping_reason, posted=posted)
 
     # -- one run per thread ------------------------------------------------
-    def _spawn(self, run: str) -> None:
-        """Start a thread for *run*. The caller holds a slot; the thread releases it."""
+    def _spawn(self, run: str) -> bool:
+        """Start a thread for *run*; the caller holds a slot and the thread releases it.
+
+        The start is the second half of the decision that claims an update, so it is taken
+        under the same lock: a stop (an update, or a signal) armed after the poll loop
+        looked must not have a wake driven into it. When a stop is armed the run is put back
+        at once with a plain reason, the slot goes with it, and False says so (ENG-105).
+        """
         thread = threading.Thread(target=self._drive_guarded, args=(run,),
                                   name=f"talvan-run-{run[-8:]}", daemon=True)
         with self._threads_lock:
-            self._threads[run] = thread
-        thread.start()
+            stopped = self._stopping or self.stop_event.is_set()
+            if not stopped:
+                # Register and start under the lock: a claim that looks between the two
+                # would see no thread and exec over a run that is about to begin.
+                self._threads[run] = thread
+                thread.start()
+        if stopped:
+            log.info("run %s arrived while the seat is stopping; putting it back", run)
+            self._slots.release()
+            self._put_back(run)
+            return False
+        return True
 
     def _join_all(self, timeout: Optional[float] = None) -> None:
+        """Join every run thread against one deadline, not one timeout each.
+
+        Four runs joined for five seconds apiece would spend twenty, and launchd kills the
+        job at ExitTimeOut before the stop is written and the restart runs (ENG-105).
+        """
         with self._threads_lock:
             threads = list(self._threads.values())
+        if timeout is None:
+            for thread in threads:
+                thread.join()
+            return
+        deadline = time.monotonic() + max(0.0, float(timeout))
         for thread in threads:
-            thread.join(timeout)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            thread.join(left)
 
     def _drive_guarded(self, run: str) -> None:
         """One thread's whole life: drive a run, survive its failure, give the slot back."""
@@ -1430,8 +1462,12 @@ class Seat:
             return self._busy_locked()
 
     def _busy_locked(self) -> bool:
-        """`_busy` for a caller already holding `_threads_lock`."""
-        return any(thread.is_alive() for thread in self._threads.values())
+        """`_busy` for a caller already holding `_threads_lock`.
+
+        Any entry counts, not only a live one: a thread is registered before it starts, and
+        a restart taken in that window would exec out from under the run it just claimed.
+        """
+        return bool(self._threads)
 
     def _drain_workers(self, timeout: float) -> None:
         """Let a run in flight finish its step before anything is cancelled.
@@ -1471,7 +1507,7 @@ class Seat:
         """
         onto = str(pending.get("to_version") or "the code on disk")
         with self._threads_lock:
-            if self._stopping or self.stop_event.is_set():
+            if self._stop_signal is not None or self._stopping or self.stop_event.is_set():
                 log.info("an update is on disk, but the seat is stopping; leaving it pending")
                 return False
             if self.status.active_runs() or self._busy_locked():
@@ -1633,7 +1669,7 @@ class Seat:
                     continue
                 log.info("claimed %s: %s", run, task[:200])
                 self.status.clear_error()
-                self._spawn(run)  # the slot passes to the run's thread
+                self._spawn(run)  # the slot passes to the run's thread, or back on refusal
         finally:
             self.stop_event.set()
             if self._watcher is not None:
@@ -1650,7 +1686,10 @@ class Seat:
             else:
                 self.status.stop(self._stopping_reason or "it was stopped")
             log.info("talvan seat stopped")
-            if self._restart_onto is not None and not self._refusal:
+            with self._threads_lock:
+                restart_onto = (None if self._stop_signal is not None
+                                else self._restart_onto)
+            if restart_onto is not None and not self._refusal:
                 # An update was claimed and no run is left: come back on the new code, from the
                 # thread that owns the exit. A re-exec keeps the pid launchd knows and imports
                 # every module fresh; if the exec fails, 75 is not a clean exit, so KeepAlive
@@ -1753,15 +1792,20 @@ class Seat:
 
         A signal also outranks an update. If the seat had already claimed a restart onto new
         code, the person asking it to stop wins, or the exec would bring it back after
-        `hermes talvan stop`.
+        `hermes talvan stop`. The signal is recorded under the same lock that arms the
+        restart, so a signal landing between that decision's check and its commit is either
+        seen by the claim or cancels the armed restart — never overwritten (ENG-105).
         """
-        if self._restart_onto is not None:
-            log.info("signal %s: the update restart is cancelled; the seat stays stopped", signum)
+        with self._threads_lock:
+            self._stop_signal = signum
+            cancelled = self._restart_onto is not None
             self._restart_onto = None
+            self._stopping = True
+            self._stopping_reason = f"signal {signum}"
+        if cancelled:
+            log.info("signal %s: the update restart is cancelled; the seat stays stopped", signum)
         log.info("signal %s: finishing the step in flight (up to %ss), then stopping",
                  signum, self.settings.stop_grace_seconds)
-        self._stopping = True
-        self._stopping_reason = f"signal {signum}"
         self.stop_event.set()
 
     def _install_signals(self) -> None:

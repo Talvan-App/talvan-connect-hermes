@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from tests.test_e2e import SeatCase  # noqa: E402
-from talvan_linked import guide, supervisor  # noqa: E402
+from talvan_linked import cli, guide, supervisor, tool  # noqa: E402
 from talvan_linked.supervisor import Status, effective_status  # noqa: E402
 
 
@@ -180,6 +180,16 @@ class ReadsStopped(unittest.TestCase):
         self.assertIn("Stopped at ", text)
         self.assertIn("the process ended while it was working", text)
 
+    def test_the_status_tool_and_slash_read_a_dead_seat_as_stopped(self):
+        # `talvan_status` and `/talvan` are the two places a person looks first. Both must
+        # read the same corrected row as `hermes talvan status` (ENG-105).
+        self.status.set(pid=999_999, state="idle")
+        out = tool.collect()
+        self.assertEqual(out["seat"]["state"], "stopped")
+        self.assertFalse(out["process"]["supervisor_running"])
+        text = cli.slash("status")
+        self.assertIn("Stopped — the seat is not running.", text)
+
     def test_an_update_waiting_is_on_the_status_line(self):
         lines = guide.status_lines(
             version=supervisor.VERSION,
@@ -235,6 +245,19 @@ class RestartCommand(unittest.TestCase):
         # A machine where `hermes` is not on PATH must not exec Python onto the word `talvan`.
         self._older_interpreter()
         sys.argv[:] = ["-c", "talvan", "run"]
+        supervisor.shutil.which = lambda name: None
+        self.assertEqual(supervisor._restart_argv(), [sys.executable, "talvan", "run"])
+
+    def test_a_stdin_program_uses_the_launcher_when_there_is_one(self):
+        # `python - talvan run`: the program was read from stdin, so argv[0] is the dash.
+        self._older_interpreter()
+        sys.argv[:] = ["-", "talvan", "run"]
+        supervisor.shutil.which = lambda name: "/opt/seats/bin/hermes" if name == "hermes" else None
+        self.assertEqual(supervisor._restart_argv(), ["/opt/seats/bin/hermes", "talvan", "run"])
+
+    def test_a_stdin_program_without_the_launcher_passes_the_arguments(self):
+        self._older_interpreter()
+        sys.argv[:] = ["-", "talvan", "run"]
         supervisor.shutil.which = lambda name: None
         self.assertEqual(supervisor._restart_argv(), [sys.executable, "talvan", "run"])
 
@@ -300,6 +323,37 @@ class ClaimsTheRestartInOneStep(unittest.TestCase):
         self.assertFalse(self.seat._claim_restart({"to_version": "0.7.4"}))
         self.assertFalse(self.seat.stop_event.is_set(), "refusing must not arm a stop")
         self.assertIsNone(self.seat._restart_onto)
+
+    def test_a_run_that_is_registered_but_not_started_is_busy(self):
+        # The window between `_threads[run] = thread` and `thread.start()` is not a free
+        # seat: a restart taken there would exec out from under the run it just claimed.
+        self.seat._threads["agr_starting"] = threading.Thread(target=lambda: None)
+        self.assertFalse(self.seat._claim_restart({"to_version": "0.7.4"}))
+        self.assertFalse(self.seat.stop_event.is_set(), "refusing must not arm a stop")
+        self.assertIsNone(self.seat._restart_onto)
+
+    def test_the_join_after_the_drain_shares_one_deadline(self):
+        # launchd's ExitTimeOut is 30 s. Four threads each given the whole five seconds
+        # would overrun it before the stop was written and the restart ran (ENG-105).
+        gates = []
+        threads = []
+        for i in range(3):
+            gate = threading.Event()
+            thread = threading.Thread(target=gate.wait)
+            thread.start()
+            self.seat._threads[f"agr_{i}"] = thread
+            gates.append(gate)
+            threads.append(thread)
+        started = time.monotonic()
+        try:
+            self.seat._join_all(timeout=0.4)
+        finally:
+            elapsed = time.monotonic() - started
+            for gate in gates:
+                gate.set()
+            for thread in threads:
+                thread.join(1)
+        self.assertLess(elapsed, 0.9, "three threads must not each get the full timeout")
 
     def test_a_free_seat_takes_the_update_and_arms_the_stop_first(self):
         self.assertTrue(self.seat._claim_restart({"to_version": "0.7.4"}))
@@ -373,6 +427,23 @@ class ComesBackFromTheLoop(SeatCase):
         self.assertEqual(row["state"], "stopped")
         self.assertIn("restarting onto 0.7.4", row["stop_reason"])
         self.assertTrue(row["stopped_at"])
+
+    def test_a_wake_spawned_after_the_stop_is_put_back(self):
+        # The poll loop looked, saw no stop, and the long-poll answered with a wake after the
+        # update had armed its stop. The start must refuse, release the slot and give the run
+        # back, so the next process claims it instead of it being driven and then cancelled.
+        seat = self.seat()
+        seat.ensure_client()
+        self.mock.open_run("agr_live")
+        self.assertTrue(seat._slots.acquire(timeout=0.1))
+        seat._stopping = True
+        seat._stopping_reason = "restarting onto 0.7.4 after an update"
+        seat.stop_event.set()
+        self.assertFalse(seat._spawn("agr_live"))
+        self.assertNotIn("agr_live", seat._threads)
+        self.assertEqual(seat._slots._value, seat.concurrency, "the refused slot went back")
+        error = self.mock.ended_bodies[-1].get("error") or ""
+        self.assertIn("put back for the next start", error)
 
     def test_a_plain_stop_does_not_start_again(self):
         seat = self.seat()

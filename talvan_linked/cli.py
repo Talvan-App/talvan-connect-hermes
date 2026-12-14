@@ -873,7 +873,7 @@ def slash(raw: str) -> str:
     arg = (raw or "").strip().split()
     command = arg[0] if arg else "status"
     if command in ("status", ""):
-        data = supervisor.read_status()
+        data = supervisor.effective_status()
         if not data:
             return "The Talvan seat has never run here. Run `hermes talvan setup`."
         settings = load_settings()
