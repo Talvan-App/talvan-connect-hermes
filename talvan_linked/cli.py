@@ -728,7 +728,8 @@ def diagnose(turn_check: bool = False) -> dict:
     if alive and status.get("version") and status["version"] != supervisor.VERSION:
         report["warnings"].append(
             f"the running seat is {status['version']} but {supervisor.VERSION} is installed; "
-            "it keeps the code it started with. Restart when idle: hermes talvan restart")
+            "it keeps the code it started with. It comes back on the installed code by itself "
+            "when the current run ends; `hermes talvan restart --force` stops the run now")
     b = boot.status()
     report["boot"] = {"state": b["state"], "loaded": b["loaded"], "pid": b["pid"],
                       "installed": b["installed"]}

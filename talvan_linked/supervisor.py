@@ -457,6 +457,7 @@ class Status:
             "active": [],
             "started_at": now_iso(),
             "updated_at": now_iso(),
+            "stopped_at": None,
             "last_wake_at": None,
             "last_step_at": None,
             "last_heartbeat_at": None,
@@ -580,10 +581,25 @@ class Status:
 
 
 def read_status() -> dict:
+    """The status file, with a dead supervisor always reading `stopped`.
+
+    A process that was killed or crashed leaves its last state on disk (`idle`,
+    `working`). A reader that trusts that file would report a seat happily idling
+    when nothing is polling Talvan, so the pid decides: no live supervisor means
+    stopped, and the time comes from the last write it made.
+    """
     try:
-        return json.loads(status_path().read_text(encoding="utf-8"))
+        data = json.loads(status_path().read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    if not pid_alive(data.get("pid")):
+        if str(data.get("state") or "") not in ("stopped", "refused", "no_token"):
+            data["state"] = "stopped"
+        if not data.get("stopped_at"):
+            data["stopped_at"] = data.get("updated_at")
+    return data
 
 
 def pid_alive(pid: Optional[int]) -> bool:
@@ -684,6 +700,126 @@ class Seat:
         self._lock_file = None
         self._refusal = ""
         self._stopping = False
+        # The version of this plugin that is installed on disk, once it differs from the
+        # code this process started with. An update is never applied under a live run.
+        self._update_pending = ""
+        self._signature_at_start = self._plugin_signature()
+
+    # -- the plugin's own update ------------------------------------------
+    def _plugin_files(self) -> list[Path]:
+        root = Path(__file__).resolve().parent
+        return [root.parent / "plugin.yaml", *sorted(root.glob("*.py"))]
+
+    def _plugin_signature(self) -> tuple:
+        """The files this process loaded, as (name, mtime, size): cheap to compare often."""
+        out = []
+        for path in self._plugin_files():
+            try:
+                stat = path.stat()
+            except OSError:
+                return ()
+            out.append((path.name, stat.st_mtime_ns, stat.st_size))
+        return tuple(out)
+
+    def installed_version(self) -> str:
+        """The version in the plugin.yaml beside this package, or "" if it cannot be read.
+
+        Hermes replaces the plugin tree while the supervisor keeps the modules it started
+        with. Reading the manifest on disk is how this process notices that the code under it
+        changed, without importing the new copy.
+        """
+        manifest = Path(__file__).resolve().parent.parent / "plugin.yaml"
+        try:
+            for line in manifest.read_text(encoding="utf-8").splitlines():
+                if line.startswith("version:"):
+                    return line.split(":", 1)[1].strip().strip("\"'")
+        except OSError:
+            return ""
+        return ""
+
+    def pending_update(self) -> str:
+        """A label for the installed code when it differs from what this process loaded.
+
+        The version catches `hermes plugins update`. The file signature also catches a
+        checkout updated from git without a version bump, which is how the seat is run in
+        development.
+        """
+        if not self._signature_at_start:
+            return ""
+        if self._plugin_signature() == self._signature_at_start:
+            return ""
+        return self.installed_version() or "a newer build"
+
+    def _live_runs(self) -> int:
+        with self._threads_lock:
+            return len(self._threads)
+
+    def _note_update(self, version: str) -> None:
+        """Record an update that is waiting for the runs in flight to end."""
+        if self._update_pending == version:
+            return
+        self._update_pending = version
+        active = self._live_runs()
+        log.info("plugin %s is installed on disk; this seat runs %s. %s", version, VERSION,
+                 f"waiting for {active} run(s) to finish" if active else "restarting now")
+        record("update.pending", running=VERSION, installed=version, active=active)
+        self.status.set(update_pending=version)
+
+    def _restart_argv(self) -> list[str]:
+        """How this process was launched, so the new code can be launched the same way."""
+        original = getattr(sys, "orig_argv", None)
+        if original:
+            return list(original)
+        return [sys.executable, *sys.argv]
+
+    def _exec_new_code(self) -> None:
+        """Replace this process image with the newly installed code, in place.
+
+        A re-exec keeps the pid and the launchd job, and it also works for a seat someone
+        started by hand in a terminal. An exit with a non-zero code only comes back under
+        launchd's KeepAlive, so it would leave a hand-started seat down (ENG-105).
+        """
+        argv = self._restart_argv()
+        log.info("restarting onto the installed plugin: %s", " ".join(argv))
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as exc:
+            log.error("could not restart onto the installed plugin (%s); the seat is stopping",
+                      exc)
+            self.status.set(state="stopped", stopped_at=now_iso(), run=None)
+            self.stop_event.set()
+            self.cancel_workers()
+
+    def _restart_onto(self, version: str) -> None:
+        log.info("plugin update %s: no run is in flight, so the seat comes back on it", version)
+        record("update.applied", running=VERSION, installed=version)
+        self.status.set(state="restarting", update_pending=version, run=None)
+        self.release_lock()
+        self._exec_new_code()
+
+    def _put_back_update(self, run: str) -> None:
+        """Give back a run claimed just as an update was found, so it starts on new code."""
+        version = self._update_pending or "a new version"
+        log.info("put back %s: plugin %s is being applied", run, version)
+        record("update.put_back", run=run, installed=version)
+        try:
+            self.client.end(run, error="The seat was updating to a new version when this run "  # type: ignore[union-attr]
+                                       "arrived, so it was put back for the next start.")
+        except TalvanError as exc:
+            log.warning("could not put back %s: %s", run, _error_line(exc))
+
+    def _log_boot_origin(self) -> None:
+        """Say whether launchd owns this process, because only it restarts a stopped seat."""
+        try:
+            from .boot import LABEL  # noqa: PLC0415 - packaging concern, read only for the word
+        except Exception:  # noqa: BLE001
+            LABEL = "ai.hermes.talvan-seat"
+        service = os.environ.get("XPC_SERVICE_NAME") or ""
+        if service == LABEL:
+            log.info("started by launchd (%s); a stop comes back by itself", LABEL)
+        else:
+            log.info("started outside launchd (%s is not %r); only a supervisor you set up "
+                     "(systemd, a terminal) will start this seat again", "XPC_SERVICE_NAME", LABEL)
 
     # -- live runs --------------------------------------------------------
     def _register_heartbeat(self, hb: Heartbeat) -> None:
@@ -1139,6 +1275,7 @@ class Seat:
         results: Optional[list] = None
         session_state = ""
         steps = 0
+        ended_by_the_seat = False
         try:
             ctx = self.context(run)
             session = ctx.get("session") or {}
@@ -1158,6 +1295,13 @@ class Seat:
                 log.warning("run %s: the asker was matched by display name; set owner_id to "
                             "this asker's id (%s) for a hard gate", run, asker.get("id") or "?")
             while not self.stop_event.is_set() and not hb.cancel_event.is_set():
+                if self._update_pending:
+                    # An update landed after this run's last step. Do not start another turn
+                    # under a plugin tree that changed halfway: give the run back, let the
+                    # supervisor come up on the new code, and the next wake re-attaches.
+                    log.info("run %s: plugin update %s is pending; leaving the next turn to "
+                             "the restarted seat", run, self._update_pending)
+                    return
                 if steps >= self.settings.max_steps_per_wake:
                     log.warning("run %s asked for %d steps in one wake; leaving the rest", run, steps)
                     break
@@ -1167,6 +1311,12 @@ class Seat:
                 except TurnError as exc:
                     if hb.cancel_event.is_set():
                         log.info("run %s: the turn was stopped (%s)", run, hb.cancel_reason)
+                        if self.stop_event.is_set():
+                            # The seat went away under this turn (a stop, or a restart that
+                            # does not wait). Posting nothing and ending politely would leave
+                            # the run looking answered, so fail it with the plain reason.
+                            self._fail_stopped_run(run, hb.cancel_reason, steps)
+                            ended_by_the_seat = True
                         return
                     log.error("run %s: %s", run, exc)
                     self._fail_turn(run, exc, session, report=getattr(exc, "report", None),
@@ -1218,10 +1368,28 @@ class Seat:
             record("run.ended", run=run, steps=steps, session_state=session_state,
                    cancelled=hb.cancel_reason)
             self.status.end_run(run)
-            try:
-                self.client.end(run)
-            except TalvanError as exc:
-                log.debug("end %s: %s", run, exc.message)
+            if not ended_by_the_seat:
+                try:
+                    self.client.end(run)
+                except TalvanError as exc:
+                    log.debug("end %s: %s", run, exc.message)
+
+    def _fail_stopped_run(self, run: str, cancel_reason: str, steps: int) -> None:
+        """End a run whose turn the seat stopped, with a plain reason and no answer.
+
+        The turn wrote nothing: any calls are still in the model's head, and the
+        steps already committed are on the trace. Ending politely would leave the
+        session looking finished, so this names the stop and fails the run. The
+        reason is one sentence a person can act on.
+        """
+        reason = ("The seat stopped before this run's turn finished, so there is no answer. "
+                  "Start the seat again and send the ask again.")
+        record("run.stopped", run=run, steps=steps, reason=cancel_reason or "the seat stopped")
+        log.info("run %s failed: %s", run, reason)
+        try:
+            self.client.end(run, error=reason)  # type: ignore[union-attr]
+        except TalvanError as exc:
+            log.warning("could not end stopped run %s: %s", run, _error_line(exc))
 
     # -- one run per thread ------------------------------------------------
     def _spawn(self, run: str) -> None:
@@ -1310,9 +1478,10 @@ class Seat:
                 except secrets.TokenError:
                     continue
         self.status.set(state="idle" if self.client else "no_token",
-                        concurrency=self.concurrency)
+                        concurrency=self.concurrency, stopped_at=None)
         log.info("talvan seat up: %s as %s, %d slot(s)", self.settings.api_base,
                  self._token_source, self.concurrency)
+        self._log_boot_origin()
 
         if once:
             return self._run_once()
@@ -1336,6 +1505,15 @@ class Seat:
                 self._spawn(run)
 
             while not self.stop_event.is_set():
+                # An update on disk is applied when no run is in flight, and never under one.
+                # Until then the seat claims nothing new, so no turn starts on half-swapped code.
+                pending = self._update_pending or self.pending_update()
+                if pending:
+                    self._note_update(pending)
+                    if self._live_runs() == 0:
+                        self._restart_onto(pending)
+                    self.stop_event.wait(0.25)
+                    continue
                 if not self._slots.acquire(timeout=0.5):
                     continue
                 try:
@@ -1386,6 +1564,13 @@ class Seat:
                     self._slots.release()
                     self._put_back(run)
                     continue
+                if self._update_pending or self.pending_update():
+                    # The update landed while this long-poll was in flight. Start it on the
+                    # new code rather than half under the old; the run is given back whole.
+                    self._note_update(self._update_pending or self.pending_update())
+                    self._slots.release()
+                    self._put_back_update(run)
+                    continue
                 log.info("claimed %s: %s", run, task[:200])
                 self.status.clear_error()
                 self._spawn(run)  # the slot passes to the run's thread
@@ -1395,9 +1580,10 @@ class Seat:
             self._join_all(timeout=5)
             self.release_lock()
             if self._refusal:
-                self.status.set(state="refused", last_error=self._refusal, run=None)
+                self.status.set(state="refused", last_error=self._refusal, run=None,
+                                stopped_at=now_iso())
             else:
-                self.status.set(state="stopped", run=None)
+                self.status.set(state="stopped", run=None, stopped_at=now_iso())
             log.info("talvan seat stopped")
         return 0
 

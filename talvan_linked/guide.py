@@ -17,6 +17,14 @@ def _short(text: object, limit: int = 90) -> str:
     return value if len(value) <= limit else value[: limit - 1] + "…"
 
 
+def _when(value: object) -> str:
+    """An ISO timestamp as the minutes a person reads: ``2026-12-14 16:20``."""
+    text = str(value or "").strip()
+    if len(text) >= 16 and text[4] == "-" and text[10] in "T ":
+        return f"{text[:10]} {text[11:16]}"
+    return ""
+
+
 def who_can_ask(settings: Settings) -> str:
     """One line a person understands; no 'gate', no 'personal_agent'."""
     if not settings.personal_agent:
@@ -49,8 +57,15 @@ def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
     state = str(status.get("state") or "unknown")
     pid = status.get("pid")
     if not alive:
-        lines.append("Stopped — the seat is not running." if pid else "Stopped.")
-        if state and state != "unknown":
+        when = _when(status.get("stopped_at"))
+        if pid or when:
+            lines.append(f"Stopped at {when}. The seat is not running." if when
+                         else "Stopped — the seat is not running.")
+        else:
+            lines.append("Stopped.")
+        # A stale `idle` or `working` on disk is not a state a stopped seat is in; the
+        # reader is told the seat stopped, and only a real reason (refused, no token) is kept.
+        if state in ("paused", "refused", "no_token", "error"):
             lines.append(f"Last state: {state}")
         lines += ["", "Start it: hermes talvan start"]
     else:
@@ -69,7 +84,13 @@ def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
         running_version = str(status.get("version") or "")
         if running_version and running_version != version:
             lines.append(
-                f"  Version        running {running_version}, installed {version} — restart when idle")
+                f"  Version        running {running_version}, installed {version} — it restarts "
+                "when the current run finishes")
+        pending_version = str(status.get("update_pending") or "")
+        if pending_version:
+            lines.append(
+                f"  Update         {pending_version} is installed; it applies when the "
+                "current run finishes")
         lines.append("")
         lines.append(f"  Who can ask    {who_can_ask(settings)}")
         lines.append(f"  Other people   {other_people(settings)}")

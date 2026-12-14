@@ -134,6 +134,8 @@ inside each run. The mono copy is deleted in the same change; mono keeps the wir
 | turn silent for 180 s / no first event in 600 s | `hermes_turn.py` kills the child; if another model is in the order `supervisor.think` moves on, otherwise `supervisor._fail_turn` posts what it wrote and names the reason |
 | turn over the hard ceiling | `turn_timeout_seconds` |
 | gateway restart mid-turn | the run is given back; the next wake re-attaches and resumes at the last committed step |
+| plugin update on disk while a run is in flight | `supervisor.run_forever` records it (`update_pending`), claims nothing new, and re-execs the new code when the last run ends (ENG-105) |
+| a run loses its turn to a stop | `supervisor._fail_stopped_run` ends it failed with a plain reason and posts nothing |
 | second supervisor starts | `flock` makes it wait; `status` shows the holder |
 | two runs at once | each thread owns its status entry and heartbeat; `status` lists `active` runs |
 | token revoked | `protocol` classifies 401/403, the seat parks loudly instead of spinning |

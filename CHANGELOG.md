@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+A plugin update waits for the run in flight, and the seat comes back by itself.
+
+- `hermes plugins update` replaces the plugin tree on disk while the supervisor
+  keeps the modules it started with. The supervisor now notices the new version
+  between long-polls, records it as `update_pending`, claims no new run, and
+  re-execs the new code in place when the last run ends. Same pid, same launchd
+  job; a hand-started seat comes back too, which a non-zero exit would not.
+- A run is never started, and never starts another turn, under a tree that
+  changed under it.
+- A run whose turn is stopped outright (a forced restart, a signal) now ends
+  failed with a plain reason and posts nothing, instead of being silently given
+  back as if it had finished.
+- The status file reads `stopped` whenever no supervisor owns the pid, and
+  `hermes talvan` says when it stopped. A stale `idle` from a killed process is
+  no longer reported as a healthy seat.
+- The seat logs at boot whether launchd or a terminal started it, because only
+  the launchd job starts it again by itself.
+
 ## 0.7.3 — 2026-12-14
 
 A wake that arrives while the seat is stopping is given back, not started.

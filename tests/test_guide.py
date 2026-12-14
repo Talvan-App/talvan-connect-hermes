@@ -30,6 +30,17 @@ def test_a_stopped_seat_points_at_start():
     assert "hermes talvan start" in text
 
 
+def test_a_stopped_seat_reads_stopped_with_the_time_and_never_idle():
+    text = "\n".join(guide.status_lines(
+        version="0.7.3",
+        status={"state": "idle", "pid": 7,
+                "stopped_at": "2026-12-14T06:20:31+00:00"},
+        alive=False, settings=settings()))
+    assert "Stopped at 2026-12-14 06:20." in text
+    assert "Last state: idle" not in text, "a stopped seat is not idling"
+    assert "hermes talvan start" in text
+
+
 def test_setup_is_the_first_next_step_when_unconfigured():
     text = "\n".join(guide.status_lines(
         version="0.6.0", status={}, alive=False, settings=settings()))
@@ -67,4 +78,14 @@ def test_a_running_seat_on_older_code_is_named():
         version="0.6.1", status={"state": "idle", "pid": 7, "version": "0.5.0"},
         alive=True, settings=settings()))
     assert "running 0.5.0, installed 0.6.1" in text
-    assert "restart when idle" in text
+    assert "restarts when the current run finishes" in text
+
+
+def test_a_running_seat_with_an_update_waiting_says_so():
+    text = "\n".join(guide.status_lines(
+        version="0.6.1",
+        status={"state": "working", "pid": 7, "update_pending": "0.6.2"},
+        alive=True, settings=settings()))
+    assert "Update" in text
+    assert "0.6.2 is installed" in text
+    assert "when the current run finishes" in text

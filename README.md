@@ -95,12 +95,26 @@ Environment=HERMES_HOME=%h/.hermes
 
 ```bash
 hermes plugins update talvan-linked-seat
-hermes talvan restart            # refuses while a run is working; --force to stop it
 ```
 
 Settings in `plugins.entries.talvan-linked-seat` and everything under
-`plugin-data/talvan-linked-seat/` survive an update. The running supervisor keeps
-the code it started with, so update when the seat is idle (`hermes talvan`).
+`plugin-data/talvan-linked-seat/` survive an update.
+
+An update no longer has to wait for a quiet moment. The supervisor notices the
+new version on disk between long-polls and applies it when the run in flight has
+ended:
+
+- while a run is working, the update is recorded (`update_pending` in the status
+  file, and a line in `hermes talvan`) and no new run is claimed;
+- when the last run ends, the supervisor replaces itself with the new code in
+  place — same pid, same launchd job — so it comes back by itself whether launchd
+  or a terminal started it;
+- a run never starts a turn on a tree that changed under it. A run whose turn is
+  stopped outright (a forced restart, a signal) ends failed with a plain reason
+  and posts nothing, so it is never mistaken for an answer.
+
+`hermes talvan restart` is still there for forcing the moment; it refuses while
+a run is working unless you pass `--force`.
 
 ## Personal agents: only the owner's asks run
 
