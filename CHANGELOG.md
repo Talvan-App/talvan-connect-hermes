@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.3 — 2026-12-14
+
+A wake that arrives while the seat is stopping is given back, not started.
+
+- The long-poll can answer with a wake after a stop signal. The supervisor used
+  to claim it and start a turn that could never post, because the process that
+  posts was leaving. The run then sat open until someone closed it by hand.
+- Now the run is ended at once with a plain reason ("The seat was stopping when
+  this run arrived, so it was put back for the next start") and the next start
+  claims it. The seat log says `put back <run>: the seat is stopping`.
+
 ## 0.7.2 — 2026-12-14
 
 A seat runs the model order Talvan sends, instead of one model from a settings

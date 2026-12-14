@@ -28,6 +28,11 @@ class MockTalvan:
         self.ended_bodies: list[dict] = []
         self.resumed = 0
         self.work_failures: list[tuple[int, str]] = []
+        # A test may hold the next /work answer until it has staged a stop (the
+        # wake-arrives-while-stopping race): set `work_gate`; `work_waiting` goes
+        # up once the request is in and blocked on it.
+        self.work_gate: Optional[threading.Event] = None
+        self.work_waiting = threading.Event()
         self.started: list[dict] = []
         self.receipts: dict[str, dict] = {}
         # Lookups between jobs (ENG-64): the canned record, and the gate that refuses a read.
@@ -208,6 +213,9 @@ class MockTalvan:
                 if not self._auth():
                     return
                 body = self._body()
+                if self.path == "/v1/ai-agent-runtime/work" and mock.work_gate is not None:
+                    mock.work_waiting.set()
+                    mock.work_gate.wait(timeout=10)
                 with mock.lock:
                     mock.requests.append(("POST", self.path, body))
                     if self.path == "/v1/ai-agent-runtime/work":
