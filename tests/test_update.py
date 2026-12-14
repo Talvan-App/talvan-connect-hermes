@@ -194,15 +194,19 @@ class RestartCommand(unittest.TestCase):
 
     Hermes' launcher runs the CLI as ``python -I -c <program> talvan run``, so ``sys.argv[0]``
     is the literal string ``-c``. Getting this wrong is a restart that execs Python onto the
-    word ``talvan`` — a seat that comes back as a syntax error.
+    word ``talvan`` — a seat that comes back as a syntax error. Every branch is pinned here,
+    including the launcher one, which used to skip itself on any machine without `hermes` on
+    PATH (which is every CI job).
     """
 
     def setUp(self):
         self.original = list(sys.argv)
         self.orig_argv = getattr(sys, "orig_argv", None)
+        self.real_which = supervisor.shutil.which
 
     def tearDown(self):
         sys.argv[:] = self.original
+        supervisor.shutil.which = self.real_which
         if self.orig_argv is None:
             if hasattr(sys, "orig_argv"):
                 del sys.orig_argv
@@ -223,11 +227,16 @@ class RestartCommand(unittest.TestCase):
     def test_the_hermes_launcher_is_found_from_a_python_c_process(self):
         self._older_interpreter()
         sys.argv[:] = ["-c", "talvan", "run"]
-        argv = supervisor._restart_argv()
-        if not argv[0].endswith("hermes"):
-            self.skipTest("no hermes launcher on PATH")
-        self.assertEqual(argv[1:], ["talvan", "run"])
-        self.assertNotEqual(argv[0], sys.executable)
+        supervisor.shutil.which = lambda name: "/opt/seats/bin/hermes" if name == "hermes" else None
+        self.assertEqual(supervisor._restart_argv(),
+                         ["/opt/seats/bin/hermes", "talvan", "run"])
+
+    def test_without_the_launcher_python_takes_the_arguments(self):
+        # A machine where `hermes` is not on PATH must not exec Python onto the word `talvan`.
+        self._older_interpreter()
+        sys.argv[:] = ["-c", "talvan", "run"]
+        supervisor.shutil.which = lambda name: None
+        self.assertEqual(supervisor._restart_argv(), [sys.executable, "talvan", "run"])
 
     def test_a_script_is_run_with_its_own_interpreter(self):
         self._older_interpreter()
@@ -235,35 +244,150 @@ class RestartCommand(unittest.TestCase):
         self.assertEqual(supervisor._restart_argv(), [sys.executable, "/tmp/seat-run.py",
                                                       "talvan", "run"])
 
+    def test_a_bare_command_is_its_path_when_it_is_on_path(self):
+        self._older_interpreter()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        launcher = Path(tmp.name) / "hermes"
+        launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(launcher, 0o755)
+        sys.argv[:] = ["hermes", "talvan", "run"]
+        supervisor.shutil.which = lambda name: str(launcher) if name == "hermes" else None
+        self.assertEqual(supervisor._restart_argv(),
+                         [str(launcher), "talvan", "run"])
 
-class RestartsOntoNewCode(unittest.TestCase):
-    """The restart after an update: re-exec, and say so before it happens."""
+    def test_a_command_that_cannot_be_found_falls_back_to_python(self):
+        self._older_interpreter()
+        sys.argv[:] = ["hermes", "talvan", "run"]
+        supervisor.shutil.which = lambda name: None
+        self.assertEqual(supervisor._restart_argv(), [sys.executable, "hermes", "talvan", "run"])
+
+    def test_an_empty_command_line_is_just_the_interpreter(self):
+        self._older_interpreter()
+        sys.argv[:] = []
+        self.assertEqual(supervisor._restart_argv(), [sys.executable])
+
+
+class ClaimsTheRestartInOneStep(unittest.TestCase):
+    """The decision is a look; the claim is a commit. They must not be two steps (ENG-105)."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.old = os.environ.get("HERMES_HOME")
         os.environ["HERMES_HOME"] = self.tmp.name
-        self.calls: list[str] = []
-        self.original = supervisor.reexec
-        supervisor.reexec = lambda: self.calls.append("reexec")
         self.seat = supervisor.Seat(supervisor.Settings(api_base="http://127.0.0.1:1"))
+        self.ready: list[dict] = []
 
     def tearDown(self):
-        supervisor.reexec = self.original
         if self.old is None:
             os.environ.pop("HERMES_HOME", None)
         else:
             os.environ["HERMES_HOME"] = self.old
         self.tmp.cleanup()
 
-    def test_it_starts_again_on_the_new_code_and_says_so_first(self):
-        self.seat._restart_for_update({"from_version": "0.7.3", "to_version": "0.7.4",
-                                       "at": "2026-12-14T05:39:00+00:00"})
+    def watcher(self):
+        return supervisor.update_mod.UpdateWatcher(
+            is_free=lambda: not self.seat._busy(),
+            claim=self.seat._claim_restart,
+            on_ready=self.ready.append,
+            interval=0.1,
+        )
+
+    def test_a_run_claimed_in_the_gap_is_not_taken_from(self):
+        # The watcher looked, found nothing, and a wake was claimed before the claim: the
+        # claim must refuse, and the change must stay pending rather than be forgotten.
+        self.seat.status.begin_run("agr_race", session="ses_1", task="t")
+        self.assertFalse(self.seat._claim_restart({"to_version": "0.7.4"}))
+        self.assertFalse(self.seat.stop_event.is_set(), "refusing must not arm a stop")
+        self.assertIsNone(self.seat._restart_onto)
+
+    def test_a_free_seat_takes_the_update_and_arms_the_stop_first(self):
+        self.assertTrue(self.seat._claim_restart({"to_version": "0.7.4"}))
+        self.assertTrue(self.seat.stop_event.is_set())
+        self.assertTrue(self.seat._stopping)
+        self.assertIn("restarting onto 0.7.4", self.seat._stopping_reason)
+        self.assertEqual(self.seat._restart_onto["to_version"], "0.7.4")
+
+    def test_a_seat_that_is_already_stopping_does_not_come_back(self):
+        self.seat._on_signal(15)
+        self.assertFalse(self.seat._claim_restart({"to_version": "0.7.4"}))
+        self.assertIsNone(self.seat._restart_onto)
+
+    def test_a_stop_after_the_claim_cancels_the_restart(self):
+        # `hermes talvan stop` arrives while the seat is between the claim and the exec.
+        self.assertTrue(self.seat._claim_restart({"to_version": "0.7.4"}))
+        self.seat._on_signal(15)
+        self.assertIsNone(self.seat._restart_onto, "a person's stop outranks an update")
+        self.assertEqual(self.seat._stopping_reason, "signal 15")
+
+    def test_the_watcher_keeps_the_change_pending_when_the_claim_refuses(self):
+        self.tmp2 = tempfile.TemporaryDirectory()
+        root = Path(self.tmp2.name)
+        (root / "talvan_linked").mkdir()
+        (root / "talvan_linked" / "seat.py").write_text("v = 1\n", encoding="utf-8")
+        (root / "plugin.yaml").write_text('version: "0.7.3"\n', encoding="utf-8")
+        try:
+            busy = [False]
+            watch = supervisor.update_mod.UpdateWatcher(
+                is_free=lambda: not busy[0],
+                # The look says free; the claim sees the run that arrived in between.
+                claim=lambda row: not busy[0] and self.seat._claim_restart(row),
+                on_ready=self.ready.append,
+                interval=0.1, root=root,
+            )
+            (root / "talvan_linked" / "seat.py").write_text("v = 2\n", encoding="utf-8")
+            busy[0] = True
+            self.assertIsNone(watch.check())
+            self.assertEqual(watch.pending["to_fingerprint"],
+                             supervisor.update_mod.fingerprint(root))
+            self.assertEqual(self.ready, [], "a refused claim must not restart")
+            busy[0] = False
+            self.assertIsNotNone(watch.check(), "the change is retried once the seat is free")
+            self.assertEqual(len(self.ready), 1)
+        finally:
+            self.tmp2.cleanup()
+
+
+class ComesBackFromTheLoop(SeatCase):
+    """A claimed update re-execs from the loop's own thread, and says so before it does."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls: list[str] = []
+        self.original = supervisor.reexec
+        supervisor.reexec = lambda: self.calls.append("reexec")
+
+    def tearDown(self):
+        supervisor.reexec = self.original
+        super().tearDown()
+
+    def test_it_starts_again_on_the_new_code(self):
+        seat = self.seat()
+        seat._restart_onto = {"from_version": "0.7.3", "to_version": "0.7.4"}
+        seat._stopping = True
+        seat._stopping_reason = "restarting onto 0.7.4 after an update"
+        seat.stop_event.set()
+        self.assertEqual(seat.run_forever(), 0)
         self.assertEqual(self.calls, ["reexec"])
         row = supervisor.read_status()
         self.assertEqual(row["state"], "stopped")
         self.assertIn("restarting onto 0.7.4", row["stop_reason"])
         self.assertTrue(row["stopped_at"])
+
+    def test_a_plain_stop_does_not_start_again(self):
+        seat = self.seat()
+        seat._on_signal(15)
+        self.assertEqual(seat.run_forever(), 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(supervisor.read_status()["stop_reason"], "signal 15")
+
+    def test_the_restart_is_recorded_before_the_exec(self):
+        seat = self.seat()
+        seat.status.set(update_pending={"to_version": "0.7.4"})
+        seat._restart_for_update({"from_version": "0.7.3", "to_version": "0.7.4",
+                                  "at": "2026-12-14T05:39:00+00:00"})
+        self.assertEqual(self.calls, [], "recording is not the restart")
+        self.assertIsNone(supervisor.read_status()["update_pending"])
         kinds = [e.get("kind") for e in supervisor.read_events(20)]
         self.assertIn("update.applied", kinds)
 
@@ -302,6 +426,48 @@ class StoppedMidRun(SeatCase):
         self.seat().run_forever(once=True)
         self.assertTrue(self.mock.ended_bodies)
         self.assertNotIn("error", self.mock.ended_bodies[-1])
+
+    def test_a_step_that_lands_inside_the_grace_is_not_called_nothing(self):
+        # The stop drains the turn in flight; that turn posts its step and the run then gives
+        # way. The sentence must say the step was saved, or the person reads a lie about work
+        # they can already see (ENG-105, review 2).
+        self.mock.queue_session("Read ENG-105 and fix it")
+        self.answers('I read it.\n```talvan\n{"calls": [{"name": "tracker_add_comment", '
+                     '"input": {"issue_id": "iss_1", "body": "On it."}, "why": "Say so."}]}\n```')
+        os.environ["TALVAN_FAKE_SLEEP"] = "1"
+        seat = self.seat(stop_grace_seconds=8, max_steps_per_wake=1)
+        worker = threading.Thread(target=seat.run_forever, daemon=True)
+        worker.start()
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if (supervisor.read_status() or {}).get("state") == "working":
+                break
+            time.sleep(0.05)
+        self.assertEqual((supervisor.read_status() or {}).get("state"), "working")
+
+        seat._stopping = True
+        seat._stopping_reason = "signal 15"
+        seat.stop_event.set()
+        worker.join(timeout=30)
+
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1, "the drained turn lands its step")
+        self.assertEqual(steps[0]["calls"][0]["name"], "tracker_add_comment")
+        error = self.mock.ended_bodies[-1].get("error") or ""
+        self.assertIn("signal 15", error)
+        self.assertIn("last step it posted was saved", error)
+        self.assertNotIn("nothing was written", error)
+
+
+class GraceFitsTheBootAgent(unittest.TestCase):
+    """launchd kills the job at 30 s: the grace plus the join after it must fit (ENG-105)."""
+
+    def test_a_huge_grace_is_capped_under_the_exit_timeout(self):
+        settings = supervisor.load_settings()
+        settings.stop_grace_seconds = 120
+        self.assertEqual(settings.normalised().stop_grace_seconds, 20)
+        # 20 s of drain plus the 5 s join the loop does after it leaves 5 s to spare.
+        self.assertLessEqual(settings.stop_grace_seconds + 5, 30)
 
 
 if __name__ == "__main__":

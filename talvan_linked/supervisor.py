@@ -680,7 +680,12 @@ def _restart_argv() -> list[str]:
         launcher = shutil.which("hermes")
         if launcher:
             return [launcher, *argv[1:]]
-        return [sys.executable, *argv]
+        if first == "-m":
+            # `python -m module args` is still a real command.
+            return [sys.executable, *argv]
+        # `-c` and `-` carry their program text in the argument, and it is not in argv: Python
+        # run with either word is a syntax error, not a seat. What follows is the command.
+        return [sys.executable, *argv[1:]]
     if first.endswith(".py"):
         return [sys.executable, *argv]
     found = first if os.path.isabs(first) else (shutil.which(first) or "")
@@ -791,6 +796,9 @@ class Seat:
         self._stopping = False
         # Why this process is stopping (a signal, an update), in the words a run is ended with.
         self._stopping_reason = ""
+        # The update this process has committed to come back on. Only the poll loop's own
+        # thread execs it, and only if nothing has asked the seat to stop since (ENG-105).
+        self._restart_onto: Optional[dict] = None
         self._watcher: Optional[update_mod.UpdateWatcher] = None
 
     # -- live runs --------------------------------------------------------
@@ -1251,6 +1259,9 @@ class Seat:
         # the seat is going down, is ended with a reason rather than closed as if it answered
         # (ENG-105). See the finally below.
         finished = False
+        # Whether a step of this run landed. A stop lets the turn in flight finish, so the
+        # sentence the run is ended with must say what actually happened (ENG-105).
+        posted = False
         try:
             ctx = self.context(run)
             session = ctx.get("session") or {}
@@ -1293,6 +1304,7 @@ class Seat:
                                               usage=turn.report.usage or None,
                                               route=turn.report.route or None,
                                               note=turn.report.note or None)
+                posted = True
                 record("step.posted", run=run, step=step_no, chars=len(answer.text),
                        model=turn.report.usage.get("model"),
                        cost_usd=turn.report.usage.get("cost_usd"),
@@ -1339,7 +1351,7 @@ class Seat:
                 except TalvanError as exc:
                     log.debug("end %s: %s", run, exc.message)
             else:
-                self._end_stopped(run, self._stopping_reason)
+                self._end_stopped(run, self._stopping_reason, posted=posted)
 
     # -- one run per thread ------------------------------------------------
     def _spawn(self, run: str) -> None:
@@ -1386,16 +1398,25 @@ class Seat:
         except TalvanError:
             pass
 
-    def _end_stopped(self, run: str, why: str) -> None:
+    def _end_stopped(self, run: str, why: str, posted: bool = False) -> None:
         """A run the seat cannot finish: give it back with a reason, never as answered.
 
         A run closed with no error reads to the person as finished with nothing done — the
         half-done run ENG-105 names. The lease is given back either way, so the next wake or a
         restart can pick the work up.
+
+        The words follow what happened: the stop drains the turn in flight, so a step often
+        lands just before the seat goes. Saying "nothing was written" then would be a lie
+        about work the person can already see.
         """
-        line = (f"The seat stopped while this run was still open ({why}), so nothing was "
-                "written for this step. Ask again and it will pick the run up.")
-        record("run.stopped", run=run, reason=why)
+        if posted:
+            line = (f"The seat stopped while this run was still open ({why}). The last step it "
+                    "posted was saved, so the work above is real; the rest was not written. "
+                    "Ask again and it will pick the run up.")
+        else:
+            line = (f"The seat stopped while this run was still open ({why}), so nothing was "
+                    "written for this step. Ask again and it will pick the run up.")
+        record("run.stopped", run=run, reason=why, posted=posted)
         try:
             self.client.end(run, error=line)  # type: ignore[union-attr]
         except TalvanError as stop:
@@ -1406,7 +1427,11 @@ class Seat:
         if self.status.active_runs():
             return True
         with self._threads_lock:
-            return any(thread.is_alive() for thread in self._threads.values())
+            return self._busy_locked()
+
+    def _busy_locked(self) -> bool:
+        """`_busy` for a caller already holding `_threads_lock`."""
+        return any(thread.is_alive() for thread in self._threads.values())
 
     def _drain_workers(self, timeout: float) -> None:
         """Let a run in flight finish its step before anything is cancelled.
@@ -1435,27 +1460,41 @@ class Seat:
         log.warning("the plugin changed on disk (%s -> %s); it is applied when the run in "
                     "flight ends", row.get("from_version") or "?", row.get("to_version") or "?")
 
-    def _restart_for_update(self, pending: dict) -> None:
-        """The code on disk changed and nothing is in flight: come back on it.
+    def _claim_restart(self, pending: dict) -> bool:
+        """Take the update now, in one step, or leave it pending (ENG-105).
 
-        Re-exec, not an exit: the pid launchd knows stays the same, and the new modules are
-        imported fresh. If the exec itself fails, exit 75 — not a clean exit — so the boot
-        agent's KeepAlive starts the seat again (ENG-105).
+        The watcher looks with `is_free` and then calls this; a wake claimed between the two
+        would be killed by an exec it never saw coming, and an exec landing after `hermes
+        talvan stop` would bring the seat back after the person put it down. So the decision
+        and the commit are here, under the lock that claims runs, and the stop is armed
+        before anything execs: from this point the poll loop puts back any wake it claims.
+        """
+        onto = str(pending.get("to_version") or "the code on disk")
+        with self._threads_lock:
+            if self._stopping or self.stop_event.is_set():
+                log.info("an update is on disk, but the seat is stopping; leaving it pending")
+                return False
+            if self.status.active_runs() or self._busy_locked():
+                # A run was claimed after the watcher looked. It keeps its turn.
+                return False
+            self._stopping = True
+            self._stopping_reason = f"restarting onto {onto} after an update"
+            self._restart_onto = dict(pending)
+            self.stop_event.set()
+            return True
+
+    def _restart_for_update(self, pending: dict) -> None:
+        """An update is claimed: say so and wait for the loop to bring the seat back.
+
+        The exec itself happens in `run_forever`'s own thread, once the poll in flight has
+        returned and put back any wake it claimed — a restart from this thread would race a
+        clean exit and could leave the seat down.
         """
         onto = str(pending.get("to_version") or "the code on disk")
         log.info("the plugin changed on disk (%s -> %s); restarting onto it",
                  pending.get("from_version") or "?", onto)
         record("update.applied", **pending)
         self.status.set(update_pending=None)
-        self.status.stop(f"restarting onto {onto} after an update")
-        self.release_lock()
-        try:
-            reexec()
-        except OSError as exc:
-            log.error("could not restart onto the new code (%s); exiting so the boot agent "
-                      "starts it", exc)
-            self.status.stop(f"an update was applied and the seat could not restart itself: {exc}")
-            os._exit(75)
 
     def refuse(self, exc: Refused) -> None:
         log.error("Talvan refused this token (%s). Re-link the seat and paste the new "
@@ -1515,6 +1554,7 @@ class Seat:
         # no run is in flight (ENG-105). Never in --once, which is one wake and out.
         self._watcher = update_mod.UpdateWatcher(
             is_free=lambda: not self._busy(),
+            claim=self._claim_restart,
             on_pending=self._note_update_pending,
             on_cleared=lambda: self.status.set(update_pending=None),
             on_ready=self._restart_for_update,
@@ -1610,6 +1650,20 @@ class Seat:
             else:
                 self.status.stop(self._stopping_reason or "it was stopped")
             log.info("talvan seat stopped")
+            if self._restart_onto is not None and not self._refusal:
+                # An update was claimed and no run is left: come back on the new code, from the
+                # thread that owns the exit. A re-exec keeps the pid launchd knows and imports
+                # every module fresh; if the exec fails, 75 is not a clean exit, so KeepAlive
+                # starts the seat again (ENG-105).
+                log.info("coming back on the updated code")
+                try:
+                    reexec()
+                except OSError as exc:
+                    log.error("could not restart onto the new code (%s); exiting so the boot "
+                              "agent starts it", exc)
+                    self.status.stop("an update was applied and the seat could not restart "
+                                     f"itself: {exc}")
+                    os._exit(75)
         return 0
 
     def _put_back(self, run: str) -> None:
@@ -1691,16 +1745,28 @@ class Seat:
             log.info("talvan seat stopped")
         return 0
 
+    def _on_signal(self, signum: int) -> None:
+        """A signal means the seat is stopping (ENG-105).
+
+        Not a cancel: a turn in flight may be one call from answering, and the poll loop
+        drains it for `stop_grace_seconds` before cancelling.
+
+        A signal also outranks an update. If the seat had already claimed a restart onto new
+        code, the person asking it to stop wins, or the exec would bring it back after
+        `hermes talvan stop`.
+        """
+        if self._restart_onto is not None:
+            log.info("signal %s: the update restart is cancelled; the seat stays stopped", signum)
+            self._restart_onto = None
+        log.info("signal %s: finishing the step in flight (up to %ss), then stopping",
+                 signum, self.settings.stop_grace_seconds)
+        self._stopping = True
+        self._stopping_reason = f"signal {signum}"
+        self.stop_event.set()
+
     def _install_signals(self) -> None:
         def handler(signum, _frame):
-            # Not a cancel: a signal means the seat is stopping, and a turn in flight may be
-            # one call from answering. The poll loop drains it for `stop_grace_seconds` and only
-            # then cancels, so nothing is thrown away that could have landed (ENG-105).
-            log.info("signal %s: finishing the step in flight (up to %ss), then stopping",
-                     signum, self.settings.stop_grace_seconds)
-            self._stopping = True
-            self._stopping_reason = f"signal {signum}"
-            self.stop_event.set()
+            self._on_signal(signum)
 
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:

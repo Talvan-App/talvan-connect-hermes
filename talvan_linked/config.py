@@ -149,9 +149,11 @@ class Settings:
         self.turn_idle_seconds = max(10, int(self.turn_idle_seconds or 180))
         self.turn_first_event_seconds = max(30, int(self.turn_first_event_seconds or 600))
         self.max_steps_per_wake = max(1, int(self.max_steps_per_wake or 12))
-        # launchd's ExitTimeOut is 30 s: a grace longer than 25 s is a promise nobody keeps.
+        # launchd's ExitTimeOut is 30 s. The loop drains for the grace and then joins the run
+        # threads for 5 s more, so a grace above 20 would promise a wait nobody keeps and the
+        # seat would be killed before the run is ended (ENG-105).
         grace = 20 if self.stop_grace_seconds is None else int(self.stop_grace_seconds)
-        self.stop_grace_seconds = max(0, min(25, grace))
+        self.stop_grace_seconds = max(0, min(20, grace))
         self.update_check_seconds = max(1, int(self.update_check_seconds or 5))
         self.concurrency = max(1, min(32, int(self.concurrency or 4)))
         self.model = str(self.model or "").strip()

@@ -94,6 +94,7 @@ class UpdateWatcher(threading.Thread):
 
     def __init__(self, *, is_free: Callable[[], bool],
                  on_ready: Callable[[dict], None],
+                 claim: Optional[Callable[[dict], bool]] = None,
                  on_pending: Optional[Callable[[dict], None]] = None,
                  on_cleared: Optional[Callable[[], None]] = None,
                  baseline: Optional[str] = None,
@@ -102,6 +103,12 @@ class UpdateWatcher(threading.Thread):
         super().__init__(name="talvan-update-watch", daemon=True)
         self.is_free = is_free
         self.on_ready = on_ready
+        # `is_free` is a look, not a promise: a wake can be claimed between it and the
+        # restart. `claim` is the seat's own decision, taken under its lock: it returns True
+        # only if it has committed to restarting, and False if a run appeared or the seat is
+        # stopping — in which case the change stays pending and the next look tries again
+        # (ENG-105).
+        self.claim = claim
         self.on_pending = on_pending
         self.on_cleared = on_cleared
         self.root = Path(root or ROOT)
@@ -131,6 +138,10 @@ class UpdateWatcher(threading.Thread):
             if not self.is_free():
                 return None
             row = dict(self.pending or {})
+            if self.claim is not None and not self.claim(dict(row)):
+                # The seat took a run, or began stopping, after the look above. Nothing may
+                # be taken from it, and nothing may be forgotten: keep the change pending.
+                return None
             self.baseline = now
             self.version = row.get("to_version") or self.version
             self.pending = None
