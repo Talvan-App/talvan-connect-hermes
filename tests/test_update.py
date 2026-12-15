@@ -374,6 +374,41 @@ class ClaimsTheRestartInOneStep(unittest.TestCase):
         self.assertIsNone(self.seat._restart_onto, "a person's stop outranks an update")
         self.assertEqual(self.seat._stopping_reason, "signal 15")
 
+    def test_a_stop_during_a_status_write_cannot_freeze_the_seat(self):
+        # A signal is handled on the main thread, which is often inside a status write. If the
+        # claim reads the status while it holds the run lock, the handler waits for the run
+        # lock and the claim waits for the status lock: neither releases, the seat freezes
+        # and ignores the stop (ENG-105, review 4).
+        seat = self.seat
+        reached = threading.Event()
+        real_active_runs = seat.status.active_runs
+
+        def watched_active_runs():
+            reached.set()
+            return real_active_runs()
+
+        seat.status.active_runs = watched_active_runs  # type: ignore[method-assign]
+        claimed: list[bool] = []
+        watcher = threading.Thread(
+            target=lambda: claimed.append(seat._claim_restart({"to_version": "0.7.4"})),
+            daemon=True)
+        stopped = threading.Event()
+        try:
+            # The main thread is inside a status write for the whole of this block.
+            with seat.status._lock:
+                watcher.start()
+                self.assertTrue(reached.wait(5), "the claim must reach its status read")
+                threading.Thread(target=lambda: (seat._on_signal(15), stopped.set()),
+                                 daemon=True).start()
+                self.assertTrue(stopped.wait(5),
+                                "a stop during a status write must not wait on the run lock")
+            watcher.join(5)
+        finally:
+            seat.status.active_runs = real_active_runs  # type: ignore[method-assign]
+        self.assertFalse(watcher.is_alive(), "the claim must not be left waiting")
+        self.assertEqual(claimed, [False], "the update stays pending once the seat is stopping")
+        self.assertIsNone(seat._restart_onto, "a person's stop outranks an update")
+
     def test_the_watcher_keeps_the_change_pending_when_the_claim_refuses(self):
         self.tmp2 = tempfile.TemporaryDirectory()
         root = Path(self.tmp2.name)

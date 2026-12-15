@@ -1506,11 +1506,19 @@ class Seat:
         before anything execs: from this point the poll loop puts back any wake it claims.
         """
         onto = str(pending.get("to_version") or "the code on disk")
+        # The status is read before the run lock is taken, never under it. `Status` has a
+        # lock of its own and a signal is handled on the main thread, which is often inside
+        # a status write: reading the status while holding `_threads_lock` leaves the stop
+        # handler waiting for the run lock and the claim waiting for the status lock, and
+        # neither releases — the seat freezes and ignores the stop (ENG-105, review 4).
+        # `_busy_locked` under the lock still decides, because every run is registered in
+        # `_threads` before it starts and removed only after it has ended.
+        runs_in_flight = self.status.active_runs()
         with self._threads_lock:
             if self._stop_signal is not None or self._stopping or self.stop_event.is_set():
                 log.info("an update is on disk, but the seat is stopping; leaving it pending")
                 return False
-            if self.status.active_runs() or self._busy_locked():
+            if runs_in_flight or self._busy_locked():
                 # A run was claimed after the watcher looked. It keeps its turn.
                 return False
             self._stopping = True
