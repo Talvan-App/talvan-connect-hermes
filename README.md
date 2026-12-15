@@ -357,6 +357,7 @@ through the credential route.
 | A bad gateway | a 5xx from the edge is retried; one blip never shows as `error`, and the next successful poll clears the state and message |
 | A long turn | the heartbeat carries `progress` (`elapsed_seconds`, `calls`, `files`), so the run page shows `7m 12s · 84 calls · 3 files` while the model works |
 | Silence | a turn is stopped after `turn_idle_seconds` with no stream event, or `turn_first_event_seconds` to the first; `turn_timeout_seconds` is only the hard ceiling |
+| A thread that goes quiet | the run ends failed with a plain reason and the thread is recorded dead (`dead` in the status file, `thread.dead` in `events.jsonl`); the next wake opens a fresh thread, and `status` reads `degraded: N stalled threads (id)` instead of `idle` |
 | A stopped turn | whatever it had written is posted, and the step (or `/end {error}`) names the reason |
 | Restart | `GET /runs` on start: an open run is re-attached and driven, not waited out |
 | Crash mid-turn | the run is given back (`POST /end`); the next wake resumes at the last committed step and never runs a write twice |
@@ -379,7 +380,8 @@ server's shapes and lease semantics, and `tests/fake_hermes.py` stands in for
 tests cover: a text answer posted as the next step, an action asked for with a
 `why` and the loop continuing while `done` is false, a heartbeat during a slow
 turn, progress on the heartbeat, a turn stopped for silence (with what it wrote
-posted) and a turn left alone while it keeps talking, the hard ceiling,
+posted) and a turn left alone while it keeps talking, a stalled thread recorded dead with
+the next wake on a fresh one and the status reading degraded, the hard ceiling,
 re-attach to an open run, a refused token parking the seat, a second supervisor
 not double-polling, two runs driven at the same time in separate slots (with a
 turn-time file proving they overlapped), a serial seat keeping them in order, the

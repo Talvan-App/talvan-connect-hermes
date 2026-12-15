@@ -63,13 +63,16 @@ class TurnError(RuntimeError):
 
     def __init__(self, message: str, stderr: str = "", code: Optional[int] = None,
                  partial: str = "", kind: str = "failed", minutes: int = 0,
-                 usage: Optional[dict] = None):
+                 usage: Optional[dict] = None, session_id: str = ""):
         self.stderr = stderr
         self.code = code
         self.partial = partial
         self.kind = kind
         self.minutes = minutes
         self.usage = dict(usage or {})
+        # The Hermes thread this attempt was on, when the stream named it before stopping. A turn
+        # that goes quiet leaves a thread behind; the seat needs its id to record it as dead.
+        self.session_id = session_id
         super().__init__(message)
 
 
@@ -292,6 +295,7 @@ def _run_once(prompt: str, settings: Settings, source: str,
     events = 0
     calls = 0
     files: set[str] = set()
+    turn_session = ""
     stopped = ""
     stop_kind = ""
     stop_minutes = 0
@@ -323,7 +327,7 @@ def _run_once(prompt: str, settings: Settings, source: str,
     pending = b""
 
     def handle(line: str) -> None:
-        nonlocal result, result_at, last_event, seen_event, calls, events
+        nonlocal result, result_at, last_event, seen_event, calls, events, turn_session
         line = line.strip()
         if not line:
             return
@@ -333,6 +337,10 @@ def _run_once(prompt: str, settings: Settings, source: str,
             return
         events += 1
         kind = event.get("type")
+        if event.get("session_id"):
+            # Named as soon as the turn starts, so a turn that later goes quiet still leaves
+            # the id of the thread it was on.
+            turn_session = str(event["session_id"])
         # `system/init` is written before the agent starts, so it is not proof the model is
         # alive: a cold load that follows still gets the longer first-event allowance.
         if kind != "system":
@@ -421,19 +429,20 @@ def _run_once(prompt: str, settings: Settings, source: str,
     if stopped:
         partial = str((result or {}).get("text") or "".join(text_parts) or "").strip()
         raise TurnError(stopped, stderr=stderr, code=proc.returncode, partial=partial,
-                        kind=stop_kind or "stopped", minutes=stop_minutes, usage=ledger)
+                        kind=stop_kind or "stopped", minutes=stop_minutes, usage=ledger,
+                        session_id=turn_session)
     if result is None:
         raise TurnError("the Hermes turn ended without a final message", stderr=stderr,
                         code=proc.returncode, partial="".join(text_parts).strip(),
-                        kind="no_result", usage=ledger)
+                        kind="no_result", usage=ledger, session_id=turn_session)
     text = str(result.get("text") or "".join(text_parts) or "").strip()
     if result.get("error") and not text:
         raise TurnError(f"the Hermes turn failed: {result['error']}", stderr=stderr,
                         code=result.get("exit_code") or proc.returncode, kind="failed",
-                        usage=ledger)
+                        usage=ledger, session_id=turn_session)
     return TurnResult(
         text=text,
-        session_id=str(result.get("session_id") or ""),
+        session_id=str(result.get("session_id") or turn_session or ""),
         exit_code=int(result.get("exit_code") or 0),
         duration_ms=int(result.get("duration_ms") or (time.time() - started) * 1000),
         error=str(result.get("error") or ""),

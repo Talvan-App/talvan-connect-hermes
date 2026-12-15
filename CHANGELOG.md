@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.4 — 2026-12-16
+
+A thread that stops making progress is stopped, marked dead, and shown (ENG-128).
+
+- A stall used to hand the run to the next model on the same thread, so the seat kept
+  driving a thread that was never coming back and read `idle` while it did. A stall now
+  ends the run failed with a plain reason ("The thread stopped making progress for 10
+  minutes, so the seat stopped it… ask again and it starts on a fresh thread"). A model
+  that refuses or is out of usage still hands over to the next model in the order.
+- The thread a stalled turn was on is recorded dead in the status file — id, time,
+  reason, run and model — and `thread.dead` goes on `events.jsonl`. The seat never
+  attaches to a dead id again; the next wake opens a fresh thread.
+- `hermes talvan status` reads `degraded: N stalled threads (id, …)` while any thread is
+  dead, instead of `idle`, and the dead entries are listed under `--verbose`. The state
+  is decided in one place, so the local line and Talvan read the same record.
+- The stream's `session_id` is kept on a turn's error, so a turn that goes quiet after it
+  started still leaves the id of the thread it was on.
+
+What to do: update, then restart the seat when it is idle.
+
 ## 0.7.3 — 2026-12-14
 
 A wake that arrives while the seat is stopping is given back, not started.

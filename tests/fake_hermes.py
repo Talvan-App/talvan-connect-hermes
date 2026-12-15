@@ -65,7 +65,7 @@ def write_ledger(*, failed: bool = False, failure: str = "") -> None:
         "provider": asked_provider or "fake",
         "estimated_cost_usd": 0.0 if unpriced else float(os.environ.get("TALVAN_FAKE_COST") or 0.02),
         "input_tokens": 120, "output_tokens": 40, "total_tokens": 160,
-        "api_calls": 1, "session_id": "local-fake",
+        "api_calls": 1, "session_id": os.environ.get("TALVAN_FAKE_SESSION") or "local-fake",
         "completed": not failed, "failed": failed,
     }
     if unpriced:
@@ -108,7 +108,15 @@ extra_stderr = os.environ.get("TALVAN_FAKE_STDERR")
 if extra_stderr:
     print(extra_stderr, file=sys.stderr, flush=True)
 
-emit({"type": "system", "subtype": "init", "model": "fake", "session_id": "s"})
+# The thread a real stream names at init, so a stalled turn can be recorded dead. A test can
+# name it (TALVAN_FAKE_SESSION) to tell one attempt's thread from the next.
+fake_session = os.environ.get("TALVAN_FAKE_SESSION") or "s"
+_session_prefix = os.environ.get("TALVAN_FAKE_SESSION_PREFIX")
+if _session_prefix:
+    # One thread per turn, numbered by which turn this is: a test can tell a fresh thread from
+    # the one a stall killed.
+    fake_session = f"{_session_prefix}{index}"
+emit({"type": "system", "subtype": "init", "model": "fake", "session_id": fake_session})
 
 # A model the seat pinned that its provider will not serve: the turn ends with an error and the
 # ledger says the run failed, exactly as a throttled or out-of-credits provider does.
@@ -120,7 +128,7 @@ if asked_model and asked_model in fail_models:
     why = os.environ.get("TALVAN_FAKE_FAIL_REASON") or "HTTP 429: rate limit reached"
     ledger_failure = os.environ.get("TALVAN_FAKE_LEDGER_FAILURE") or why
     write_ledger(failed=True, failure=ledger_failure)
-    emit({"type": "result", "session_id": "local-fake", "exit_code": 1, "text": "", "error": why})
+    emit({"type": "result", "session_id": fake_session, "exit_code": 1, "text": "", "error": why})
     raise SystemExit(1)
 
 # A model that goes quiet: it says it started and then says nothing, so the seat's own silence
@@ -164,7 +172,7 @@ if chunks > 0:
 else:
     emit({"type": "text", "text": answer})
 
-emit({"type": "result", "session_id": "local-fake", "exit_code": 0, "text": answer,
+emit({"type": "result", "session_id": fake_session, "exit_code": 0, "text": answer,
       "tokens": {"input": 1, "output": 1, "total": 2}, "duration_ms": 1})
 write_ledger()
 

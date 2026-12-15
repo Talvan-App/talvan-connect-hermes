@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -58,6 +59,10 @@ class SeatCase(unittest.TestCase):
             return (self.home / "briefs.log").read_text(encoding="utf-8")
         except OSError:
             return ""
+
+    def status(self) -> dict:
+        path = self.home / "plugin-data" / "talvan-linked-seat" / "status.json"
+        return json.loads(path.read_text(encoding="utf-8"))
 
 
 class OneTextAnswer(SeatCase):
@@ -155,7 +160,8 @@ class TurnLimitsStopSilenceNotWork(SeatCase):
         self.assertLess(time.time() - started, 4.5, "the idle limit, not the sleep, ended it")
         self.assertEqual(self.mock.step_bodies(), [], "nothing was produced to post")
         error = self.mock.ended_bodies[-1].get("error")
-        self.assertIn("sent nothing for 1s", error)
+        self.assertIn("stopped making progress for 1 minute", error)
+        self.assertIn("fresh thread", error, "the person is told what happens next")
 
     def test_a_turn_that_keeps_talking_is_left_to_finish(self):
         os.environ["TALVAN_FAKE_CHUNKS"] = "6"
@@ -180,7 +186,7 @@ class TurnLimitsStopSilenceNotWork(SeatCase):
         self.assertEqual(len(steps), 1, "the partial work is not thrown away")
         self.assertTrue(steps[0]["text"])
         self.assertIn("The first half", steps[0]["text"])
-        self.assertIn("sent nothing for 1s", steps[0]["text"])
+        self.assertIn("stopped making progress", steps[0]["text"])
         self.assertIn("Stopped before finishing", steps[0]["text"])
 
     def test_the_hard_ceiling_still_bounds_a_turn(self):
@@ -341,26 +347,86 @@ class TheOrderTalvanSends(SeatCase):
         self.assertNotIn("cost_usd", step["usage"],
                          "an unpriced failed attempt makes the step cost unknown")
 
-    def test_a_model_that_goes_quiet_is_left_for_the_next_one(self):
+    def test_a_model_that_goes_quiet_ends_the_run_and_the_thread_is_recorded_dead(self):
+        # ENG-128: a thread that stops making progress is dead, not slow. The run ends with a
+        # plain reason instead of being handed to another model on a thread that never returns.
         os.environ["TALVAN_FAKE_STALL_MODELS"] = "deepseek-flash"
         os.environ["TALVAN_FAKE_STALL_SLEEP"] = "20"
+        os.environ["TALVAN_FAKE_SESSION"] = "thread-dead-1"
         self.mock.queue_session("Fix the failing import in ENG-412", models=self.MODELS,
                                 routes=self.routes(["DeepSeek Flash", "Opus"]))
         self.answers("Answered after the quiet one was left.")
+        seat = self.seat(turn_first_event_seconds=1, turn_idle_seconds=1)
 
-        self.seat(turn_first_event_seconds=1, turn_idle_seconds=1).run_forever(once=True)
+        seat.run_forever(once=True)
 
-        self.assertEqual(self.tried(), ["deepseek-flash", "claude-opus"])
+        self.assertEqual(self.tried(), ["deepseek-flash"],
+                         "a stall ends the run; no second model is started on the dead thread")
         step = self.mock.step_bodies()[0]
-        self.assertEqual(step["usage"]["model"], "claude-opus")
-        self.assertEqual(step["usage"]["input_tokens"], 120)
-        self.assertEqual(step["usage"]["output_tokens"], 40)
-        self.assertNotIn("cost_usd", step["usage"],
-                         "a stalled model left no cost record, so step cost must read unknown")
-        self.assertNotIn("cost_unknown", step["usage"])
-        self.assertEqual(step["route"]["from"], "DeepSeek Flash")
+        self.assertEqual(step["outcome"], "failed")
+        self.assertIn("stopped making progress", step["text"])
+        self.assertIn("fresh thread", step["text"])
+        self.assertNotIn("thread-dead-1", step["text"],
+                         "the thread id belongs in the record, not the sentence a person reads")
+        self.assertNotIn("deepseek-flash", step["text"], "and so does the model id")
         self.assertEqual(step["route"]["reason"], "stalled")
         self.assertEqual(step["route"]["minutes"], 1)
+        self.assertTrue(self.mock.ended, "the run is given back, not left open on the host")
+
+        status = self.status()
+        dead = status["dead"]
+        self.assertEqual([entry["id"] for entry in dead], ["thread-dead-1"])
+        self.assertEqual(dead[0]["reason"], "stalled")
+        self.assertEqual(dead[0]["run"], "agr_test")
+        self.assertTrue(dead[0]["at"], "a dead thread is recorded with the time it died")
+        self.assertIsNone(status["attached"], "the seat is no longer attached to the dead thread")
+        self.assertEqual(status["state"], "degraded",
+                         "a seat holding a dead thread is degraded, not idle")
+
+    def test_the_next_run_opens_a_fresh_thread_after_a_stall(self):
+        # Two wakes on one seat: the first thread stalls and is recorded dead, the second runs
+        # on a thread of its own. Nothing reuses the dead id (ENG-128).
+        os.environ.pop("TALVAN_FAKE_SESSION", None)
+        os.environ["TALVAN_FAKE_SESSION_PREFIX"] = "thread-"
+        os.environ["TALVAN_FAKE_STALL_MODELS"] = "deepseek-flash"
+        os.environ["TALVAN_FAKE_STALL_SLEEP"] = "20"
+        first = self.mock.queue_session("Fix the failing import", models=self.MODELS,
+                                        routes=self.routes(["DeepSeek Flash"]))
+        second = self.mock.queue_session("Now try the import again", models=self.MODELS,
+                                         routes=self.routes(["Opus"]))
+        self.answers("never arrives", "Fixed on a fresh thread.")
+        seat = self.seat(concurrency=1, turn_first_event_seconds=1, turn_idle_seconds=1)
+        runner = threading.Thread(target=seat.run_forever, daemon=True)
+        runner.start()
+        try:
+            deadline = time.time() + 30
+            while time.time() < deadline and len(self.mock.step_bodies()) < 2:
+                time.sleep(0.05)
+        finally:
+            seat.stop_event.set()
+            seat.cancel_workers()
+            runner.join(timeout=15)
+
+        self.assertEqual(self.mock.ended[:2], [first["id"], second["id"]])
+        self.assertEqual(self.tried(), ["deepseek-flash", "claude-opus"],
+                         "the stalled model was not retried, and the second wake ran fresh")
+
+        status = self.status()
+        self.assertEqual([entry["id"] for entry in status["dead"]], ["thread-0"],
+                         "the stalled thread stays on the record")
+        self.assertEqual(status["attached"], "thread-1",
+                         "the next attempt attached to a new thread, never the dead one")
+
+    def test_the_seat_will_not_attach_to_a_thread_it_marked_dead(self):
+        # The guard behind "never use a dead thread again": whichever path offers the id, it is
+        # refused and the seat opens a fresh thread instead.
+        seat = self.seat()
+        seat.status.mark_dead("thread-dead-3", run="agr_test", reason="stalled", minutes=2)
+
+        self.assertFalse(seat.status.attach("thread-dead-3"))
+        self.assertIsNone(seat.status.data["attached"])
+        self.assertTrue(seat.status.attach("thread-other-3"))
+        self.assertEqual(seat.status.data["attached"], "thread-other-3")
 
     def test_when_every_model_fails_the_run_says_which_ones_and_why(self):
         os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash,claude-opus"
