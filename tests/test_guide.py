@@ -25,7 +25,7 @@ def test_idle_panel_answers_is_it_running_who_can_ask_what_needs_me():
 def test_a_dead_thread_reads_as_degraded_with_its_id_not_as_idle():
     """ENG-128: a seat that lost a thread is degraded, and the line names the thread."""
     text = "\n".join(guide.status_lines(
-        version="0.7.4",
+        version="0.7.5",
         status={"state": "degraded", "pid": 7, "dead": [
             {"id": "thread-9f2c", "run": "agr_1", "at": "2026-12-16T01:00:00+00:00",
              "reason": "stalled", "minutes": 10}]},
@@ -36,7 +36,7 @@ def test_a_dead_thread_reads_as_degraded_with_its_id_not_as_idle():
 
 def test_two_dead_threads_are_counted_and_an_unnamed_one_falls_back_to_its_run():
     text = "\n".join(guide.status_lines(
-        version="0.7.4",
+        version="0.7.5",
         status={"state": "degraded", "pid": 7, "dead": [
             {"id": "thread-a", "run": "agr_1", "reason": "stalled"},
             {"id": "", "run": "agr_2", "reason": "stalled"}]},
@@ -46,7 +46,7 @@ def test_two_dead_threads_are_counted_and_an_unnamed_one_falls_back_to_its_run()
 
 def test_a_stopped_seat_still_names_the_threads_it_lost():
     text = "\n".join(guide.status_lines(
-        version="0.7.4",
+        version="0.7.5",
         status={"state": "stopped", "pid": 7,
                 "dead": [{"id": "thread-b", "run": "agr_3", "reason": "stalled"}]},
         alive=False, settings=settings()))

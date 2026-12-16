@@ -428,6 +428,43 @@ class TheOrderTalvanSends(SeatCase):
         self.assertTrue(seat.status.attach("thread-other-3"))
         self.assertEqual(seat.status.data["attached"], "thread-other-3")
 
+    def test_a_seat_that_comes_back_from_a_pause_still_reads_degraded(self):
+        # ENG-128: the poll loop writes `idle` when a pause ends. That used to overwrite the
+        # degraded state while dead threads were still on the record, so the local line and
+        # Talvan read quiet; the state is settled from the facts instead.
+        seat = self.seat()
+        seat.status.mark_dead("thread-dead-4", run="agr_test", reason="stalled", minutes=10)
+        seat.status.set(state="paused")
+        self.assertEqual(seat.status.data["state"], "paused", "a person's pause is a verdict")
+
+        seat.status.set(state="idle")
+
+        self.assertEqual(seat.status.data["state"], "degraded")
+        self.assertIn("thread-dead-4", [e["id"] for e in seat.status.data["dead"]])
+
+    def test_one_slot_stalling_does_not_unattach_the_other_slots_thread(self):
+        # ENG-128: attached used to be one field every slot wrote and cleared. A stall in one
+        # slot now leaves the other run attached to the thread it is on.
+        seat = self.seat(concurrency=2)
+        seat.status.begin_run("agr_one")
+        seat.status.begin_run("agr_two")
+        self.assertTrue(seat.status.attach("thread-one", run="agr_one"))
+        self.assertTrue(seat.status.attach("thread-two", run="agr_two"))
+
+        seat.status.mark_dead("thread-two", run="agr_two", reason="stalled", minutes=10)
+        seat.status.end_run("agr_two")
+
+        self.assertEqual(seat.status.data["attached"], "thread-one",
+                         "the running slot keeps its thread")
+        self.assertEqual(seat.status.data["state"], "working", "a run is still in flight")
+        self.assertFalse(seat.status.attach("thread-two"),
+                         "the dead thread is refused even with another slot live")
+        self.assertEqual(seat.status.data["attached"], "thread-one")
+
+        seat.status.end_run("agr_one")
+        self.assertEqual(seat.status.data["state"], "degraded",
+                         "with nothing in flight the dead thread shows")
+
     def test_when_every_model_fails_the_run_says_which_ones_and_why(self):
         os.environ["TALVAN_FAKE_FAIL_MODELS"] = "deepseek-flash,claude-opus"
         os.environ["TALVAN_FAKE_FAIL_REASON"] = "HTTP 401: invalid api key"

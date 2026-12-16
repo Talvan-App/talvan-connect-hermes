@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.5 — 2026-12-16
+
+The degraded state holds, and one stalled slot no longer speaks for the others (ENG-128).
+
+- `Status.set` settles `state` from the facts on every write. The poll loop wrote `idle` when
+  a pause ended, which overwrote `degraded` while dead threads were still on the record, so
+  the local line and Talvan briefly read quiet again. A person's or the API's verdict
+  (`paused`, `refused`, `error`, `stopped`, `no_token`) still wins.
+- `attached` used to be a single field every slot wrote and cleared. A stall in one slot now
+  drops only that run's thread and repoints `attached` at the newest thread a live run is on,
+  so the other runs stay attached and are never reported as unattached.
+- Each `active` entry carries the `thread` it is on, so the status file says which run held a
+  thread rather than only which thread was newest.
+- Tests: a pause resumes into `degraded` while a dead thread is on record; one slot stalling
+  leaves another slot's thread attached, refuses the dead id and reads `degraded` once
+  nothing is in flight.
+
+What to do: update, then restart the seat when it is idle.
+
 ## 0.7.4 — 2026-12-16
 
 A thread that stops making progress is stopped, marked dead, and shown (ENG-128).
