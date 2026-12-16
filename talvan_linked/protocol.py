@@ -243,7 +243,8 @@ class Client:
 
     def step(self, run: str, step: int, text: str = "", calls: Optional[list] = None,
              note: Optional[str] = None, usage: Optional[dict] = None,
-             route: Optional[dict] = None, outcome: Optional[str] = None) -> dict:
+             route: Optional[dict] = None, outcome: Optional[str] = None,
+             model_error: Optional[str] = None) -> dict:
         body: dict[str, Any] = {"step": int(step), "text": text or "", "calls": list(calls or [])}
         if note:
             body["note"] = note
@@ -256,6 +257,8 @@ class Client:
             body["route"] = route
         if outcome:
             body["outcome"] = outcome
+        if model_error:
+            body["model_error"] = str(model_error)[:400]
         # A step runs Talvan's tools; give it room.
         _, data = self._post(f"/v1/ai-agent-runtime/runs/{urllib.parse.quote(run)}/steps", body, timeout=180)
         return data or {}
@@ -273,10 +276,17 @@ class Client:
         )
         return data or {}
 
-    def end(self, run: str, error: Optional[str] = None) -> dict:
+    def end(self, run: str, error: Optional[str] = None,
+            model_error: Optional[str] = None) -> dict:
         """Give the run back. With ``error`` the session fails naming why it could not finish,
-        instead of the turn vanishing; an older server ignores the field and ends politely."""
-        body = {"error": str(error)[:400]} if error else {}
+        instead of the turn vanishing; ``model_error`` marks a model/provider failure so Talvan
+        records it as a lost turn on the issue (ENG-109). An older server ignores unknown fields."""
+        body: dict[str, Any] = {}
+        err = error or model_error
+        if err:
+            body["error"] = str(err)[:400]
+        if model_error:
+            body["model_error"] = str(model_error)[:400]
         _, data = self._post(f"/v1/ai-agent-runtime/runs/{urllib.parse.quote(run)}/end", body,
                              timeout=30)
         return data or {}
