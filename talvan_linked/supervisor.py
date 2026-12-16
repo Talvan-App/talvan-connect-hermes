@@ -566,13 +566,15 @@ class Status:
 
         A seat holding a dead thread is degraded, never idle: that is the state that made the
         issue invisible (the seat read quiet while its threads were failing behind it). Paused,
-        refused, error and the rest are a person's or the API's verdict and outrank it.
+        refused, error and the rest are a person's or the API's verdict and outrank it, and they
+        outrank a run in flight too: a refusal while another run is open is still the reason the
+        seat stopped taking work, so ``working`` must not paint over it.
         """
+        if self.data.get("state") in ("starting", "paused", "refused", "error", "stopped",
+                                      "no_token"):
+            return
         if self.data.get("active"):
             self.data["state"] = "working"
-        elif self.data.get("state") in ("starting", "paused", "refused", "error", "stopped",
-                                       "no_token"):
-            return
         elif self.data.get("dead"):
             self.data["state"] = "degraded"
         else:

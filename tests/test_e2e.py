@@ -442,6 +442,41 @@ class TheOrderTalvanSends(SeatCase):
         self.assertEqual(seat.status.data["state"], "degraded")
         self.assertIn("thread-dead-4", [e["id"] for e in seat.status.data["dead"]])
 
+    def test_a_refusal_with_a_run_open_still_reads_refused(self):
+        # ENG-128: the settle used to check the active run first, so a refused token written
+        # while another run was open read `working`, and the verdict was gone for good once
+        # that run ended. The verdict wins, before and after the run closes.
+        seat = self.seat(concurrency=2)
+        seat.status.begin_run("agr_one")
+
+        seat.status.set(state="refused", last_error="Talvan refused this token")
+
+        self.assertEqual(seat.status.data["state"], "refused",
+                         "a refusal is not painted over by a run in flight")
+
+        seat.status.end_run("agr_one")
+
+        self.assertEqual(seat.status.data["state"], "refused",
+                         "the verdict survives the run it was written beside")
+        self.assertEqual(seat.status.data["last_error"], "Talvan refused this token")
+
+    def test_a_stop_with_a_run_open_still_reads_stopped(self):
+        # ENG-128: same path for a stop. A stopped seat holding a dead thread must still read
+        # stopped, not working while it runs and not degraded once it is quiet.
+        seat = self.seat()
+        seat.status.mark_dead("thread-dead-5", run="agr_test", reason="stalled", minutes=3)
+        seat.status.begin_run("agr_one")
+
+        seat.status.set(state="stopped")
+
+        self.assertEqual(seat.status.data["state"], "stopped",
+                         "a stop outranks both the live run and the dead thread")
+
+        seat.status.end_run("agr_one")
+
+        self.assertEqual(seat.status.data["state"], "stopped",
+                         "and the stop is still the state after the run is given back")
+
     def test_one_slot_stalling_does_not_unattach_the_other_slots_thread(self):
         # ENG-128: attached used to be one field every slot wrote and cleared. A stall in one
         # slot now leaves the other run attached to the thread it is on.
