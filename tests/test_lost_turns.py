@@ -37,6 +37,8 @@ class ProviderErrorClassifier(unittest.TestCase):
             "Error: 503 Service Unavailable — provider returned an error",
             '{"error": {"type": "rate_limit_error", "message": "Too many requests"}}',
             "Sorry, I encountered an error communicating with the model provider (HTTP 429: usage limit).",
+            "API error: context window exceeded for this turn.",
+            "Error: 429 Too Many Requests. The provider will retry after 30s.",
         ]
         for text in cases:
             with self.subTest(text=text[:60]):
@@ -73,6 +75,22 @@ class ProviderErrorClassifier(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(thinking.provider_error(text, calls=0), "",
                                  "an ordinary answer is not a provider refusal")
+        # An answer that names an error and then says how the work went is prose, not a refusal;
+        # reading it as one fails a healthy run and drops the text (PR 15, send-back 2).
+        for text in (
+            "API error: the model returned 500 for one row; the rest imported fine.",
+            "Provider error: the fallback retry worked and the run finished.",
+            "Model failed: the retry succeeded on the next attempt and all checks pass.",
+            "HTTP 503: service unavailable on one probe, then it came back; nothing to fix.",
+            "Rate limit reached: the test asserts the retry path covers it.",
+            "Provider returned an error: we now show it on the job.",
+        ):
+            for calls in (0, 1):
+                with self.subTest(text=text, calls=calls):
+                    self.assertEqual(
+                        thinking.provider_error(text, calls=calls), "",
+                        "an answer about an error is not a provider refusal",
+                    )
         self.assertIn(
             "usage limit",
             thinking.provider_error("You've hit your usage limit for Claude.", calls=2),

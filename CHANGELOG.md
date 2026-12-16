@@ -14,7 +14,8 @@ A turn lost to the model ends the run failed, with the reason (ENG-109).
   calls it missed are named in the record, not in the sentence the issue reads.
 - An ordinary answer that merely starts with an error word — "Status: 500 rows
   imported, 0 failed.", "Model error handling is now covered by tests." — is still an
-  answer.
+  answer. So is one that names an error and then says how the work went ("Provider
+  error: the fallback retry worked and the run finished."); its text is kept.
 - When the failed ending cannot be recorded, the seat retries with the same reason and
   then leaves the run open, rather than closing it as answered.
 - `model_error` travels on the failed step and on the ending, so the Talvan runtime

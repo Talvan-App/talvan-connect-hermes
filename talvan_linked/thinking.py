@@ -359,6 +359,24 @@ _PROVIDER_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Text that turns an error envelope into an answer about one. A refusal says only what failed;
+# anything that goes on to report how the work went ("the retry succeeded", "the rest imported
+# fine", "nothing to fix") is a step's own words, and failing the run on it drops a healthy
+# answer (PR 15, send-back 2). Each entry is a cue no provider sends: the seat's own voice (the
+# job, a probe), a test result, or a second clause that says the trouble passed.
+_ANSWER_PROSE_RE = re.compile(
+    r"\bthe\s+rest\b"
+    r"|\bnothing\b"
+    r"|\b(?:worked|works|succeeded|succeeds|recovered|came\s+back)\b"
+    r"|\bimported\b"
+    r"|\bchecks?\s+pass\b"
+    r"|\basserts?\b"
+    r"|\bprobe\b"
+    r"|\bjob\b"
+    r"|\bfor\s+one\s+row\b",
+    re.IGNORECASE,
+)
+
 
 def _first_line(value: Any, limit: int = 240) -> str:
     text = _text(value)
@@ -403,6 +421,11 @@ def _refusal_line(said: str, *, strict: bool) -> str:
     short error-envelope form is accepted only when the turn made no calls at all, and only when
     every line of it reads as an error, so ordinary prose that starts "Error:" or reports a
     status number is never a lost turn.
+
+    A raw JSON error object is machine output, so it counts on its own. Every other form must be
+    the whole message: a refusal phrase or error label with no answer prose after it. A message
+    that names an error and then says how the work went is an answer about a failure, and a run
+    that fails on it drops the text it just wrote (``_ANSWER_PROSE_RE``).
     """
     lines = [_LEADING_NOISE_RE.sub("", line).strip() for line in said.splitlines()]
     lines = [line for line in lines if line]
@@ -413,6 +436,8 @@ def _refusal_line(said: str, *, strict: bool) -> str:
     if json_line:
         return json_line
     if len(said) > _MAX_PROVIDER_ERROR_LEN or len(lines) > _MAX_PROVIDER_ERROR_LINES:
+        return ""
+    if _ANSWER_PROSE_RE.search(said):
         return ""
     if _PROVIDER_REFUSAL_RE.search(said):
         return head
