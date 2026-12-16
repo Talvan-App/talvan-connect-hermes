@@ -16,7 +16,7 @@ from mock_talvan import MockTalvan  # noqa: E402
 from talvan_linked import prompt as prompt_mod  # noqa: E402
 from talvan_linked import thinking  # noqa: E402
 from talvan_linked.config import Settings  # noqa: E402
-from talvan_linked.supervisor import Seat  # noqa: E402
+from talvan_linked.supervisor import Seat, read_events  # noqa: E402
 
 HERE = Path(__file__).parent
 FAKE = f"{sys.executable} {HERE / 'fake_hermes.py'}"
@@ -63,13 +63,20 @@ class ProviderErrorClassifier(unittest.TestCase):
             thinking.provider_error("Error: cannot read property 'x' of undefined", calls=0),
             "",
         )
-        self.assertEqual(
-            thinking.provider_error(
-                "You've hit your usage limit for Claude.",
-                calls=2,
-            ),
-            "",
-            "a turn that actively made tool calls is not a zero-call provider refusal",
+        # A report, a sentence and a subject that merely start with an error word are answers, not
+        # refusals: a false positive here kills a healthy run (PR 15, send-back 1).
+        for text in (
+            "Status: 500 rows imported, 0 failed.",
+            "Rate limit: we now allow 500 requests per minute.",
+            "Model error handling is now covered by tests.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(thinking.provider_error(text, calls=0), "",
+                                 "an ordinary answer is not a provider refusal")
+        self.assertIn(
+            "usage limit",
+            thinking.provider_error("You've hit your usage limit for Claude.", calls=2),
+            "a turn that used a tool and then hit the limit is still a lost turn",
         )
 
     def test_ledger_and_stream_error_take_precedence(self):
@@ -260,7 +267,75 @@ class LostTurnEndToEnd(unittest.TestCase):
         self.assertEqual(len(self.mock.step_bodies()), 1)
         self.assertEqual(self.mock.session["state"], "failed")
         err = self.mock.ended_bodies[0].get("error", "")
-        self.assertIn("tracker_comment_issue", err)
+        self.assertIn("no Talvan calls", err)
+        self.assertNotIn("tracker_", err, "the issue reads plain words, not tool ids")
+        self.assertIn("tracker_comment_issue",
+                      " ".join(json.dumps(e) for e in read_events()),
+                      "the record still names the calls that were missing")
+
+    def test_a_turn_that_used_a_tool_then_hit_the_limit_fails(self):
+        # PR 15, send-back 1: the refusal was only caught when the turn made no tool call at all,
+        # so a turn that read a file and then hit the limit still ended the run answered.
+        os.environ["TALVAN_FAKE_NO_LEDGER"] = "1"
+        os.environ["TALVAN_FAKE_TOOLS"] = json.dumps(
+            [{"name": "read_file", "input": {"path": "README.md"}}])
+        self.mock.queue_session("Audit open PRs")
+        self.answers("You've hit your usage limit for Claude. Your limit will reset at 6:16 AM AEST.")
+
+        self.seat().run_forever(once=True)
+
+        self.assertEqual(self.mock.step_bodies(), [],
+                         "a refusal after a tool call is never posted as an answer")
+        self.assertEqual(self.mock.session["state"], "failed")
+        self.assertIn("usage limit",
+                      self.mock.ended_bodies[-1].get("model_error", "").lower())
+
+    def test_a_turn_that_used_a_tool_but_posted_no_talvan_call_fails_the_brief(self):
+        # The brief check keys on the Talvan block, not on how many shell or file tools the turn
+        # used, so a turn that read the brief and then lost the model is still a lost turn.
+        os.environ["TALVAN_FAKE_NO_LEDGER"] = "1"
+        os.environ["TALVAN_FAKE_TOOLS"] = json.dumps(
+            [{"name": "read_file", "input": {"path": "README.md"}}])
+        brief = self.home / "audit-brief.md"
+        brief.write_text(
+            "Call tracker_delegate_issue, then tracker_comment_issue, then `finish`.\n",
+            encoding="utf-8",
+        )
+        self.mock.queue_session(
+            f"Run {brief}",
+            transcript=f"Carry out {brief}.",
+            tools=[
+                {"name": "tracker_delegate_issue"},
+                {"name": "tracker_comment_issue"},
+                {"name": "finish"},
+            ],
+        )
+        self.answers("I read the brief and will pick the rest up next time.")
+
+        self.seat().run_forever(once=True)
+
+        self.assertEqual(self.mock.step_bodies(), [])
+        self.assertEqual(self.mock.session["state"], "failed")
+        err = self.mock.ended_bodies[-1].get("error", "")
+        self.assertIn("no Talvan calls", err)
+        self.assertNotIn("tracker_", err)
+
+    def test_a_failed_ending_that_cannot_be_posted_never_closes_as_answered(self):
+        # PR 15, send-back 1: when the error end failed, the finally block called a plain end and
+        # the lost run closed as answered. It retries with the same reason, then leaves it open.
+        os.environ["TALVAN_FAKE_NO_LEDGER"] = "1"
+        self.mock.queue_session("Audit open PRs")
+        self.answers("Claude usage limit reached. Your 5-hour usage limit resets at 06:16:41 AEST.")
+        self.mock.end_failures = 2
+
+        self.seat().run_forever(once=True)
+
+        self.assertTrue(self.mock.ended_bodies, "the seat tried to record the failure")
+        for body in self.mock.ended_bodies:
+            self.assertTrue(body.get("error"), "every end carries the reason")
+            self.assertTrue(body.get("model_error"), "and the model-error marker")
+        self.assertNotIn(self.mock.session["state"], ("done", "answered"),
+                         "the run is left open, never closed as answered")
 
     def test_review_round_refusal_ends_failed_not_done(self):
         os.environ["TALVAN_FAKE_NO_LEDGER"] = "1"

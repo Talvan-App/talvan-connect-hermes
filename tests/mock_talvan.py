@@ -26,8 +26,16 @@ class MockTalvan:
         self.heartbeat_bodies: list[dict] = []
         self.ended: list[str] = []
         self.ended_bodies: list[dict] = []
+        # Make the next `end` attempts fail, so a test can prove a run is never closed as a plain
+        # answer when its failed ending cannot be recorded (ENG-109).
+        self.end_failures = 0
         self.resumed = 0
         self.work_failures: list[tuple[int, str]] = []
+        # A test may hold the next /work answer until it has staged a stop (the
+        # wake-arrives-while-stopping race): set `work_gate`; `work_waiting` goes
+        # up once the request is in and blocked on it.
+        self.work_gate: Optional[threading.Event] = None
+        self.work_waiting = threading.Event()
         self.started: list[dict] = []
         self.receipts: dict[str, dict] = {}
         # Lookups between jobs (ENG-64): the canned record, and the gate that refuses a read.
@@ -209,6 +217,9 @@ class MockTalvan:
                 if not self._auth():
                     return
                 body = self._body()
+                if self.path == "/v1/ai-agent-runtime/work" and mock.work_gate is not None:
+                    mock.work_waiting.set()
+                    mock.work_gate.wait(timeout=10)
                 with mock.lock:
                     mock.requests.append(("POST", self.path, body))
                     if self.path == "/v1/ai-agent-runtime/work":
@@ -256,6 +267,9 @@ class MockTalvan:
                         if verb == "end":
                             mock.ended.append(run_id)
                             mock.ended_bodies.append(body)
+                            if mock.end_failures > 0:
+                                mock.end_failures -= 1
+                                return self._json(503, {"error": "temporarily unavailable"})
                             session = mock._session(run_id)
                             err = (body.get("error") or body.get("model_error") or "").strip()
                             if err and session.get("state") in ("queued", "working"):

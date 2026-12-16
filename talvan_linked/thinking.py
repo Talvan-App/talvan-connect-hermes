@@ -292,9 +292,10 @@ def reason_for(*texts: Any, ledger: Any = None) -> str:
     return "error"
 
 
-# Maximum length of a zero-call message we inspect as a possible provider refusal. Real provider
-# errors are short (1-6 lines, 40-1000 chars); long prose is an answer, never a raw refusal.
-_MAX_PROVIDER_ERROR_LEN = 2000
+# Maximum shape of a message we inspect as a possible provider refusal. Real provider errors are
+# short (1-6 lines, 40-800 chars); long prose is an answer, never a raw refusal.
+_MAX_PROVIDER_ERROR_LEN = 800
+_MAX_PROVIDER_ERROR_LINES = 6
 
 # Leading emoji/symbol noise Hermes or a gateway may prepend to an error line.
 _LEADING_NOISE_RE = re.compile(r"^[\s⚠️❌🚫❗🔴*#>\-–—:]+")
@@ -313,22 +314,31 @@ _PROVIDER_REFUSAL_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-# Error-shaped first line from a provider SDK, HTTP client, or Hermes error formatter.
-_ERROR_ENVELOPE_RE = re.compile(
-    r"^(?:error(?:\s+code)?\s*[:\-\[]"
+# One line that reads as a provider/API error, and not as prose. The error word has to be a label
+# (followed by a separator or the end of the line), and an HTTP status has to be followed by its
+# reason phrase. "Status: 500 rows imported, 0 failed." is a report, not an error; "Rate limit: we
+# now allow 500 requests per minute." is a sentence, not a limit; "Model error handling is now
+# covered by tests." is a subject, not a failure.
+_HTTP_REASON = (
+    r"(?:too\s+many\s+requests|rate\s+limit|overloaded|service\s+unavailable"
+    r"|internal\s+server\s+error|bad\s+gateway|gateway\s+timeout|unauthorized|forbidden"
+    r"|request\s+timeout|error|errors)"
+)
+
+_ERROR_LINE_RE = re.compile(
+    r"^(?:error(?:\s+code)?\s*(?:[:\-–—\[]|$)"
     r"|api\s+error\b"
     r"|provider\s+error\b"
-    r"|llm\s+(?:call\s+)?(?:error|failed)\b"
-    r"|model\s+(?:call\s+)?(?:error|failed)\b"
-    r"|http\s+[45]\d\d\b"
-    r"|status(?:\s+code)?\s*:?\s*[45]\d\d\b"
+    r"|llm\s+(?:call\s+)?(?:error|failed)\s*(?:[:\-–—\[]|$)"
+    r"|model\s+(?:call\s+)?(?:error|failed)\s*(?:[:\-–—\[]|$)"
+    r"|(?:http\s+|status(?:\s+code)?\s*:?\s*)?[45]\d\d\b[\s:;,\-–—]*" + _HTTP_REASON + r"\b"
     r"|request\s+failed\b"
     r"|provider\s+returned\s+(?:an?\s+)?error\b"
     r"|error\s+calling\s+(?:the\s+)?(?:model|provider|api)\b"
     r"|could\s+not\s+(?:reach|call|contact)\s+(?:the\s+)?(?:model|provider|api)\b"
     r"|sorry,?\s+i\s+(?:encountered|hit)\s+an?\s+(?:error|rate\s+limit|usage\s+limit)\b"
     r"|an?\s+(?:api|provider|model)\s+error\s+occurred\b"
-    r"|rate[ _]limit(?:_error)?\s*(?:reached|exceeded|:)"
+    r"|rate[ _]limit(?:_error)?\s*(?:reached|exceeded)\b"
     r"|overloaded_error\b"
     r"|api\s+is\s+(?:currently\s+)?overloaded\b"
     r"|authentication_error\b"
@@ -340,11 +350,12 @@ _ERROR_ENVELOPE_RE = re.compile(
 )
 
 # Provider/API signal words that distinguish a real provider error envelope from a generic
-# "Error: ..." example a model might quote in prose.
+# "Error: ..." example a model might quote in prose. Bare numbers are deliberately absent: they
+# appear in ordinary reports ("500 rows imported", "0 failed").
 _PROVIDER_SIGNAL_RE = re.compile(
     r"\b(?:provider|model|llm|api|quota|usage\s+limit|rate[ _]limit|too\s+many\s+requests"
     r"|overloaded|unavailable|fallback|authentication|unauthorized|forbidden|api[ _]key"
-    r"|credits|billing|401|402|403|429|500|502|503|529)\b",
+    r"|credits|billing|authentication_error|invalid[ _]api[ _]key|insufficient_quota)\b",
     re.IGNORECASE,
 )
 
@@ -384,13 +395,41 @@ def _json_error_line(text: str) -> str:
     return _first_line(data.get("message") or data.get("detail") or text)
 
 
+def _refusal_line(said: str, *, strict: bool) -> str:
+    """The refusal line when the whole short message is a provider refusal, else ``""``.
+
+    ``strict`` is for a turn that already used a tool: only the unambiguous forms count then (a
+    raw JSON error object, or a refusal phrase such as a usage limit that fills the message). The
+    short error-envelope form is accepted only when the turn made no calls at all, and only when
+    every line of it reads as an error, so ordinary prose that starts "Error:" or reports a
+    status number is never a lost turn.
+    """
+    lines = [_LEADING_NOISE_RE.sub("", line).strip() for line in said.splitlines()]
+    lines = [line for line in lines if line]
+    if not lines or any("```" in line for line in lines):
+        return ""
+    head = lines[0][:240]
+    json_line = _json_error_line(said)
+    if json_line:
+        return json_line
+    if len(said) > _MAX_PROVIDER_ERROR_LEN or len(lines) > _MAX_PROVIDER_ERROR_LINES:
+        return ""
+    if _PROVIDER_REFUSAL_RE.search(said):
+        return head
+    if strict:
+        return ""
+    if all(_ERROR_LINE_RE.match(line) for line in lines) and _PROVIDER_SIGNAL_RE.search(said):
+        return head
+    return ""
+
+
 def provider_error(text: Any, *, calls: int = 0, error: Any = "", ledger: Any = None) -> str:
     """One-line plain reason when a turn failed on the model or its provider (ENG-109), else ``""``.
 
-    Checks the usage ledger first, then the stream ``error`` field, then a zero-call message
-    that is itself a provider refusal (usage limit, rate limit, overload, auth or raw API error).
-    A turn that made tool calls, or an ordinary prose answer that merely mentions ``429`` or
-    ``usage limit``, returns ``""``.
+    Checks the usage ledger first, then the stream ``error`` field, then the message itself when
+    the whole of it is a provider refusal (usage limit, rate limit, overload, auth or a raw API
+    error). A refusal counts even when the turn used a tool before it hit the limit; an ordinary
+    answer that merely mentions ``429`` or ``usage limit`` returns ``""``.
     """
     if isinstance(ledger, dict):
         failure = _first_line(ledger.get("failure"))
@@ -401,24 +440,10 @@ def provider_error(text: Any, *, calls: int = 0, error: Any = "", ledger: Any = 
     err_line = _first_line(error)
     if err_line:
         return err_line
-    if calls and int(calls) > 0:
-        return ""
     said = _text(text)
-    if not said or len(said) > _MAX_PROVIDER_ERROR_LEN:
+    if not said:
         return ""
-    json_line = _json_error_line(said)
-    if json_line:
-        return json_line
-    head = _first_line(said)
-    if not head:
-        return ""
-    if _PROVIDER_REFUSAL_RE.search(said):
-        return head
-    if _ERROR_ENVELOPE_RE.match(head) and (
-        _classify_text(said) is not None or _PROVIDER_SIGNAL_RE.search(said)
-    ):
-        return head
-    return ""
+    return _refusal_line(said, strict=bool(calls and int(calls) > 0))
 
 
 def answered_by(ledger: Any, models: list[Model], asked: Optional[Model]) -> Optional[Model]:

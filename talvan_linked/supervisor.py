@@ -93,19 +93,49 @@ class OrderExhausted(TurnError):
         self.report = report
 
 
+def _model_error(exc: TurnError) -> Optional[str]:
+    """The ``model_error`` to send when a turn was lost to the model rather than to a person.
+
+    Talvan reads it as "this ending is a model failure" and never records the run as answered
+    (ENG-109). A stop a person or the seat itself asked for is not a model failure.
+    """
+    return str(exc) if exc.kind in ("failed", "no_result", "stalled") else None
+
+
 def _model_reason(exc: TurnError) -> str:
     """Why a model was left, as one of Talvan's codes.
 
     Empty when the seat stopped the turn itself (a cancel, the ceiling) or Hermes would not
-    start: there is no model to blame, so the run ends saying why instead of moving on.
+    start: there is no model to blame, so the run ends saying why instead of moving on. A stall
+    never reaches here: the thread it was on is dead, so ``think`` ends the run instead of
+    handing it to the next model (ENG-128).
     """
-    if exc.kind == "stalled":
-        return "stalled"
     if exc.kind in ("no_result", "failed"):
         # Read the ledger's ``failure`` field first, then the turn error, then stderr.
         return thinking.reason_for(str(exc), exc.stderr, ledger=exc.usage)
     return ""
 
+
+STALLED_TEXT = (
+    "The thread stopped making progress for {minutes}, so the seat stopped it. The work already "
+    "done is above; ask again and it starts on a fresh thread."
+)
+
+
+def _minutes_word(minutes: int) -> str:
+    count = max(1, int(minutes or 0))
+    return f"{count} minute" if count == 1 else f"{count} minutes"
+
+
+def _stalled_error(exc: TurnError) -> TurnError:
+    """A stall said in plain words, for the person reading the step.
+
+    The thread and model ids stay in the status file and the event record; the sentence posted
+    to the run names neither, because a person cannot act on either.
+    """
+    return TurnError(STALLED_TEXT.format(minutes=_minutes_word(exc.minutes)),
+                     stderr=exc.stderr, code=exc.code, partial=exc.partial, kind="stalled",
+                     minutes=exc.minutes, usage=exc.usage, session_id=exc.session_id)
 
 
 # --------------------------------------------------------------------------- paths
@@ -464,6 +494,13 @@ class Status:
             "last_error": None,
             "consecutive_errors": 0,
             "session_state": None,
+            # The thread (a Hermes session) this seat is working on now, when it has one. A dead
+            # thread is never attached to again, so this is cleared when its thread stops.
+            "attached": None,
+            # Threads that stopped making progress: {id, run, at, reason, minutes, model}. They
+            # stay here until the seat restarts, so a degraded pool reads as degraded rather
+            # than idle, and nothing resumes a thread that is gone.
+            "dead": [],
             "turns": 0,
             "steps": 0,
             "heartbeats": 0,
@@ -522,11 +559,64 @@ class Status:
                 last = active[-1] if active else {}
                 self.data.update(run=last.get("run"), session=last.get("session"),
                                  task=last.get("task"), agent=last.get("agent"))
-            if active:
-                self.data["state"] = "working"
-            elif self.data.get("state") not in ("paused", "refused", "error"):
-                self.data["state"] = "idle"
+            self._settle_state()
             self._touch()
+
+    def _settle_state(self) -> None:
+        """The one place ``state`` is decided, so the local line and Talvan read the same thing.
+
+        A seat holding a dead thread is degraded, never idle: that is the state that made the
+        issue invisible (the seat read quiet while its threads were failing behind it). Paused,
+        refused and error are a person's or the API's verdict and outrank it.
+        """
+        if self.data.get("active"):
+            self.data["state"] = "working"
+        elif self.data.get("state") in ("paused", "refused", "error", "stopped"):
+            return
+        elif self.data.get("dead"):
+            self.data["state"] = "degraded"
+        else:
+            self.data["state"] = "idle"
+
+    # -- threads ---------------------------------------------------------
+    def attach(self, thread: str) -> bool:
+        """Say which thread this run is on. A dead thread is refused, so it is never resumed."""
+        thread = str(thread or "")
+        if not thread:
+            return False
+        with self._lock:
+            if self.is_dead(thread):
+                log.warning("thread %s stopped making progress; not attaching to it again", thread)
+                self.data["attached"] = None
+                self._touch()
+                return False
+            self.data["attached"] = thread
+            self._touch()
+            return True
+
+    def is_dead(self, thread: str) -> bool:
+        with self._lock:
+            return any(entry.get("id") == thread for entry in self.data.get("dead") or [])
+
+    def mark_dead(self, thread: str, *, run: str = "", reason: str = "stalled",
+                  minutes: int = 0, model: str = "", detail: str = "") -> dict:
+        """Record a thread that stopped making progress, and stop being attached to it.
+
+        The id, the time and the reason stay in the status file: the seat's own line and Talvan
+        read the same record, and the next attempt opens a fresh thread instead of resuming this
+        one. One entry per thread, newest first.
+        """
+        entry = {"id": str(thread or ""), "run": str(run or ""), "at": now_iso(),
+                 "reason": reason, "minutes": int(minutes or 0), "model": str(model or ""),
+                 "detail": str(detail or "")[:200]}
+        with self._lock:
+            dead = [e for e in self.data.get("dead") or [] if e.get("id") != entry["id"]]
+            self.data["dead"] = [entry] + dead
+            if not entry["id"] or self.data.get("attached") == entry["id"]:
+                self.data["attached"] = None
+            self._settle_state()
+            self._touch()
+        return entry
 
     def clear_error(self) -> None:
         """A successful call proves the API is reachable: stop showing an old failure.
@@ -539,6 +629,7 @@ class Status:
             if self.data.get("state") == "error":
                 self.data["state"] = "idle"
             self.data["last_error"] = None
+            self._settle_state()
             self._touch()
 
     def error(self, line: str, *, threshold: int = 1) -> None:
@@ -555,10 +646,12 @@ class Status:
         with self._lock:
             self.data["consecutive_errors"] = 0
             self.data["last_error"] = None
-            if self.data.get("active"):
-                self.data["state"] = "working"
-            elif self.data.get("state") not in ("paused", "refused", "stopped"):
-                self.data.update(state="idle", run=None, session=None, task=None, agent=None)
+            if self.data.get("state") == "error":
+                self.data["state"] = "idle"
+            if not self.data.get("active") and self.data.get("state") not in (
+                    "paused", "refused", "stopped"):
+                self.data.update(run=None, session=None, task=None, agent=None)
+            self._settle_state()
             self._touch()
 
     def active_runs(self) -> list[dict]:
@@ -859,6 +952,17 @@ class Seat:
                 except TurnError as exc:
                     if exc.partial:
                         last_partial = exc.partial
+                    if exc.kind == "stalled":
+                        # A thread that stops making progress is dead, not slow (ENG-128). This
+                        # used to hand the run to the next model, which drove a thread that was
+                        # never coming back and left the seat reading quiet while it did. Record
+                        # the thread dead, end the run with a plain reason, and let the next wake
+                        # open a fresh thread. One attempt per stalled thread.
+                        if order and asked is not None:
+                            switches.append(thinking.Switch(left=asked, reason="stalled",
+                                                            minutes=exc.minutes))
+                        self._thread_stalled(run, exc, asked, step_no)
+                        raise _stop_error(_stalled_error(exc), asked, ran_model=True) from None
                     reason = _model_reason(exc)
                     if not reason or not order or asked is None:
                         # The seat stopped this turn, Hermes would not start, or there is no next
@@ -890,6 +994,7 @@ class Seat:
                 # The turn is a real Hermes session; name it so it reads as part of one Talvan thread
                 # in the owner's session list instead of an untitled one-off.
                 if turn.session_id:
+                    self.status.attach(turn.session_id)
                     rename_session(turn.session_id, f"Talvan · {title} · step {step_no}")
                 try:
                     answer = prompt_mod.parse_answer(turn.text)
@@ -906,19 +1011,24 @@ class Seat:
                              "with no block.")
                     continue
                 if answer.text.strip() or answer.calls:
-                    # A 0-call turn while the brief (review job or brief file) still expected
-                    # Talvan calls is a lost turn, never a finished answer (ENG-109).
-                    if not answer.calls and turn.calls == 0:
+                    # A turn with no Talvan block while the brief (review job or brief file) still
+                    # expected Talvan calls is a lost turn, never a finished answer (ENG-109). The
+                    # block is what counts, not how many shell or file tools the turn used before
+                    # it lost the model: half a brief is not an answer either way.
+                    if not answer.calls:
                         missing = prompt_mod.expected_calls(ctx, called_tools)
                         if missing:
                             exc = TurnError(
-                                f"the turn made no calls while the brief expected {', '.join(missing[:4])}",
+                                "the turn made no Talvan calls, so the rest of the brief did not run",
                                 stderr=turn.stderr,
                                 code=turn.exit_code,
                                 partial="",
                                 kind="failed",
                                 usage=turn.usage,
                             )
+                            # Tool names belong in the record, never in the sentence the issue reads.
+                            record("turn.missing_calls", run=run, step=step_no, expected=missing,
+                                   called=sorted(called_tools))
                             if not order or asked is None:
                                 raise _stop_error(exc, asked, ran_model=True) from None
                             attempt_usage = (thinking.usage_report(turn.usage, models, asked, turn.duration_ms)
@@ -984,6 +1094,24 @@ class Seat:
             text=(EMPTY_ANSWER_TEXT if problem == "empty" else UNREADABLE_BLOCK_TEXT), calls=[]),
             thinking.report(ctx=ctx, ledger={}, asked=None, switches=switches,
                             to_name="" if switches else None, prior_usage=attempts or None))
+
+    def _thread_stalled(self, run: str, exc: TurnError, asked: Optional[thinking.Model],
+                        step_no: int) -> dict:
+        """The thread a stalled turn was on is dead: record it and stop being attached to it.
+
+        Its id, the time and the reason sit in the status file beside the run, so the seat's own
+        line and Talvan read the same record, and ``Status.attach`` refuses the id if anything
+        ever offers it again.
+        """
+        thread = str(exc.session_id or "")
+        entry = self.status.mark_dead(thread, run=run, reason="stalled", minutes=exc.minutes,
+                                      model=(asked.model if asked else ""), detail=str(exc))
+        record("thread.dead", run=run, step=step_no, thread=thread, reason="stalled",
+               minutes=exc.minutes, model=(asked.model if asked else ""), error=str(exc)[:300])
+        log.error("run %s step %d: thread %s stalled (%s); marked dead, the run ends, the next "
+                  "wake opens a fresh thread", run, step_no, thread or "?",
+                  _minutes_word(exc.minutes))
+        return entry
 
     def _turn_settings(self, ctx: dict) -> Settings:
         """The settings one turn runs with.
@@ -1100,7 +1228,7 @@ class Seat:
             or report.usage.get("output_tokens")
         ))
         has_report = bool(report and (report.route or has_spend))
-        model_err = str(exc) if exc.kind in ("failed", "no_result", "stalled") else None
+        model_err = _model_error(exc)
         record("turn.failed", run=run, failure_kind=exc.kind, error=str(exc)[:300])
         if text or has_report:
             step_no = int(session.get("steps") or 0) + 1
@@ -1124,12 +1252,16 @@ class Seat:
                                        session_state=out.get("state") or "failed")
                 if out.get("done"):
                     self.status.update_run(run, last_error=str(exc))
-                    return True  # the step and its reason are on the trace
             except TalvanError as stop:
                 log.warning("run %s: could not post the stopped turn's work: %s", run, stop.message)
+        # The run is given back even when the step above closed it: the ending still carries the
+        # reason and model_error, so nothing reads the trace as answered.
         self.status.update_run(run, last_error=str(exc))
         try:
             self.client.end(run, error=str(exc), model_error=model_err)  # type: ignore[union-attr]
+            return True
+        except RunClosed:
+            # Someone else's ending already closed it; the failure is on the trace.
             return True
         except TalvanError as stop:
             log.debug("end %s with an error: %s", run, stop.message)
@@ -1180,6 +1312,7 @@ class Seat:
         session_state = ""
         steps = 0
         ended_early = False
+        lost_error: Optional[TurnError] = None
         try:
             ctx = self.context(run)
             session = ctx.get("session") or {}
@@ -1212,6 +1345,9 @@ class Seat:
                     log.error("run %s: %s", run, exc)
                     ended_early = self._fail_turn(run, exc, session,
                                                   report=getattr(exc, "report", None), ctx=ctx)
+                    # If the failed ending did not land, the run is retried with the same reason
+                    # below, never closed as a plain end (which would read as answered).
+                    lost_error = exc
                     session_state = "failed"
                     return
                 answer = turn.answer
@@ -1265,10 +1401,21 @@ class Seat:
                    cancelled=hb.cancel_reason)
             self.status.end_run(run)
             if not ended_early:
-                try:
-                    self.client.end(run)
-                except TalvanError as exc:
-                    log.debug("end %s: %s", run, exc.message)
+                if lost_error is not None:
+                    # A model failure that has not been recorded yet: one more try with the same
+                    # reason and model_error, and if that fails too, leave the run open so Talvan
+                    # can fail it. A plain end here would read as answered (ENG-109).
+                    try:
+                        self.client.end(run, error=str(lost_error),
+                                        model_error=_model_error(lost_error))  # type: ignore[union-attr]
+                    except TalvanError as exc:
+                        log.warning("run %s: could not record the failed ending (%s); leaving the "
+                                    "run open rather than closing it as answered", run, exc.message)
+                else:
+                    try:
+                        self.client.end(run)
+                    except TalvanError as exc:
+                        log.debug("end %s: %s", run, exc.message)
 
     # -- one run per thread ------------------------------------------------
     def _spawn(self, run: str) -> None:
@@ -1309,7 +1456,8 @@ class Seat:
     def _end_with_error(self, run: str, exc: Optional[BaseException]) -> None:
         try:
             if isinstance(exc, TurnError):
-                self.client.end(run, error=str(exc))  # type: ignore[union-attr]
+                self.client.end(run, error=str(exc),
+                                model_error=_model_error(exc))  # type: ignore[union-attr]
             else:
                 self.client.end(run)  # type: ignore[union-attr]
         except TalvanError:
@@ -1422,6 +1570,17 @@ class Seat:
                     self._slots.release()
                     log.warning("a wake without a run; ignoring")
                     continue
+                if self.stop_event.is_set():
+                    # The stop came while this long-poll was in flight, and the poll
+                    # answered with a wake anyway. A turn started now could never
+                    # post: the process that posts is on its way out. Seen
+                    # 2026-12-14 15:48:54-57: `signal 15`, then `claimed agr_…`,
+                    # then `talvan seat stopped`; the turn ran for nothing and the
+                    # run sat open until it was closed by hand. Give it back at once
+                    # with a plain reason, so the next start claims it.
+                    self._slots.release()
+                    self._put_back(run)
+                    continue
                 log.info("claimed %s: %s", run, task[:200])
                 self.status.clear_error()
                 self._spawn(run)  # the slot passes to the run's thread
@@ -1436,6 +1595,20 @@ class Seat:
                 self.status.set(state="stopped", run=None)
             log.info("talvan seat stopped")
         return 0
+
+    def _put_back(self, run: str) -> None:
+        """End a run claimed by a supervisor that is stopping, with a plain reason.
+
+        The run has a lease and no turn; without this it stays open until the
+        lease lapses and someone closes it. With the reason the session is queued
+        again and the next start claims it.
+        """
+        log.info("put back %s: the seat is stopping", run)
+        try:
+            self.client.end(run, error="The seat was stopping when this run arrived, "  # type: ignore[union-attr]
+                                       "so it was put back for the next start.")
+        except TalvanError as exc:
+            log.warning("could not put back %s: %s", run, _error_line(exc))
 
     def _run_once(self) -> int:
         """`--once`: drive what a previous process left open, then claim at most one wake."""
@@ -1481,6 +1654,10 @@ class Seat:
             run = str((wake.get("run") or {}).get("id") or "")
             if not run:
                 self._slots.release()
+                return 0
+            if self.stop_event.is_set():
+                self._slots.release()
+                self._put_back(run)
                 return 0
             task = str((wake.get("wake") or {}).get("task") or "")
             log.info("claimed %s: %s", run, task[:200])

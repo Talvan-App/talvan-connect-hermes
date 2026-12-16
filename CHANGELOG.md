@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.7.5 — 2026-12-16
+
+A turn lost to the model ends the run failed, with the reason (ENG-109).
+
+- A turn that comes back as a provider refusal — a usage or rate limit, a quota, an
+  overload, an auth error, a raw API error, or a non-zero exit with no tool call — now
+  ends the run failed instead of being posted as a 0-call answer. That holds when the
+  turn used a file or shell tool first and then hit the limit.
+- A turn that posts no Talvan calls while the brief — a review job or a brief file —
+  still expected some now ends the run failed with one plain sentence. A text-only
+  final step fails too, even when the referenced file only mentions a tool name. The
+  calls it missed are named in the record, not in the sentence the issue reads.
+- An ordinary answer that merely starts with an error word — "Status: 500 rows
+  imported, 0 failed.", "Model error handling is now covered by tests." — is still an
+  answer.
+- When the failed ending cannot be recorded, the seat retries with the same reason and
+  then leaves the run open, rather than closing it as answered.
+- `model_error` travels on the failed step and on the ending, so the Talvan runtime
+  marks the turn lost and tells the issue.
+
+What to do: update, then restart the seat when it is idle.
+
+## 0.7.4 — 2026-12-16
+
+A thread that stops making progress is stopped, marked dead, and shown (ENG-128).
+
+- A stall used to hand the run to the next model on the same thread, so the seat kept
+  driving a thread that was never coming back and read `idle` while it did. A stall now
+  ends the run failed with a plain reason ("The thread stopped making progress for 10
+  minutes, so the seat stopped it… ask again and it starts on a fresh thread"). A model
+  that refuses or is out of usage still hands over to the next model in the order.
+- The thread a stalled turn was on is recorded dead in the status file — id, time,
+  reason, run and model — and `thread.dead` goes on `events.jsonl`. The seat never
+  attaches to a dead id again; the next wake opens a fresh thread.
+- `hermes talvan status` reads `degraded: N stalled threads (id, …)` while any thread is
+  dead, instead of `idle`, and the dead entries are listed under `--verbose`. The state
+  is decided in one place, so the local line and Talvan read the same record.
+- The stream's `session_id` is kept on a turn's error, so a turn that goes quiet after it
+  started still leaves the id of the thread it was on.
+
+What to do: update, then restart the seat when it is idle.
+
+## 0.7.3 — 2026-12-14
+
+A wake that arrives while the seat is stopping is given back, not started.
+
+- The long-poll can answer with a wake after a stop signal. The supervisor used
+  to claim it and start a turn that could never post, because the process that
+  posts was leaving. The run then sat open until someone closed it by hand.
+- Now the run is ended at once with a plain reason ("The seat was stopping when
+  this run arrived, so it was put back for the next start") and the next start
+  claims it. The seat log says `put back <run>: the seat is stopping`.
+
+## 0.7.2 — 2026-12-14
+
+A seat runs the model order Talvan sends, instead of one model from a settings
+file (ENG-106).
+
+- Every wake carries the agent's model order. The seat now reads it and runs
+  down that chain, so a model that refuses or runs out of usage hands the turn
+  to the next one instead of ending the run.
+- A step reports which model answered, the tokens it used and what it cost.
+  When the model switched mid-run, the step names the model that failed and
+  why.
+- A step no model could run now fails, with a plain reason in words, rather
+  than being posted as an empty answer.
+- The seat still starts on the model in its own settings when a wake carries no
+  order, so an older Talvan keeps working.
+
+What to do: update, then restart the seat when it is idle. A running seat keeps
+the code it started with. This release is what lets one provider hitting its
+usage limit stop ending runs as answered.
+
 ## 0.7.1 — 2026-12-11
 
 0.7.0 broke `hermes talvan`; this fixes it.
