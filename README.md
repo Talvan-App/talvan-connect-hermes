@@ -357,7 +357,7 @@ through the credential route.
 | A bad gateway | a 5xx from the edge is retried; one blip never shows as `error`, and the next successful poll clears the state and message |
 | A long turn | the heartbeat carries `progress` (`elapsed_seconds`, `calls`, `files`), so the run page shows `7m 12s · 84 calls · 3 files` while the model works |
 | Silence | a turn is stopped after `turn_idle_seconds` with no stream event, or `turn_first_event_seconds` to the first; `turn_timeout_seconds` is only the hard ceiling |
-| A thread that goes quiet | the run ends failed with a plain reason and the thread is recorded dead (`dead` in the status file, `thread.dead` in `events.jsonl`); the next wake opens a fresh thread, and `status` reads `degraded: N stalled threads (id)` instead of `idle` |
+| A thread that goes quiet | the run ends failed with a plain reason and the thread is recorded dead (`dead` in the status file, `thread.dead` in `events.jsonl`); the next wake opens a fresh thread, and `status` reads `degraded: N stalled threads (id)` instead of `idle`. `attached` names the newest thread a live run is on, so a stall in one slot leaves the others attached, and the state cannot be written back to `idle` while a dead thread is on the record |
 | A stopped turn | whatever it had written is posted, and the step (or `/end {error}`) names the reason |
 | Restart | `GET /runs` on start: an open run is re-attached and driven, not waited out |
 | Crash mid-turn | the run is given back (`POST /end`); the next wake resumes at the last committed step and never runs a write twice |

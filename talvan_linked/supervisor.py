@@ -507,8 +507,16 @@ class Status:
         }
 
     def set(self, **values: Any) -> None:
+        """Write fields and let the facts settle ``state``.
+
+        A caller that writes ``idle`` is making a claim, not a verdict: after a pause resumes,
+        the seat used to go back to ``idle`` while it still held dead threads, so the local line
+        and Talvan read quiet while the pool was degraded (ENG-128). Verdicts a person or the
+        API made (paused, refused, error, stopped, no_token) are left alone.
+        """
         with self._lock:
             self.data.update(values)
+            self._settle_state()
             self._touch()
 
     def bump(self, key: str, n: int = 1) -> None:
@@ -522,7 +530,7 @@ class Status:
             self.data["consecutive_errors"] = 0
             active = [r for r in self.data.get("active", []) if r.get("run") != run]
             active.append({"run": run, "session": session, "task": task, "agent": agent,
-                           "state": "working", "started_at": now_iso(),
+                           "state": "working", "thread": None, "started_at": now_iso(),
                            "last_step_at": None, "last_heartbeat_at": None, "progress": None})
             self.data["active"] = active
             self.data.update(run=run, session=session, task=task, agent=agent,
@@ -567,32 +575,54 @@ class Status:
 
         A seat holding a dead thread is degraded, never idle: that is the state that made the
         issue invisible (the seat read quiet while its threads were failing behind it). Paused,
-        refused and error are a person's or the API's verdict and outrank it.
+        refused, error and the rest are a person's or the API's verdict and outrank it, and they
+        outrank a run in flight too: a refusal while another run is open is still the reason the
+        seat stopped taking work, so ``working`` must not paint over it.
         """
+        if self.data.get("state") in ("starting", "paused", "refused", "error", "stopped",
+                                      "no_token"):
+            return
         if self.data.get("active"):
             self.data["state"] = "working"
-        elif self.data.get("state") in ("paused", "refused", "error", "stopped"):
-            return
         elif self.data.get("dead"):
             self.data["state"] = "degraded"
         else:
             self.data["state"] = "idle"
 
     # -- threads ---------------------------------------------------------
-    def attach(self, thread: str) -> bool:
-        """Say which thread this run is on. A dead thread is refused, so it is never resumed."""
+    def attach(self, thread: str, run: str = "") -> bool:
+        """Say which thread this run is on. A dead thread is refused, so it is never resumed.
+
+        With several runs in flight `attached` names the newest thread a live run is on, while
+        each active entry keeps its own ``thread``; a stall in one slot then cannot pretend the
+        other slots are unattached.
+        """
         thread = str(thread or "")
         if not thread:
             return False
         with self._lock:
             if self.is_dead(thread):
                 log.warning("thread %s stopped making progress; not attaching to it again", thread)
-                self.data["attached"] = None
+                self._recompute_attached()
                 self._touch()
                 return False
+            if run:
+                for entry in self.data.get("active", []):
+                    if entry.get("run") == run:
+                        entry["thread"] = thread
+                        break
             self.data["attached"] = thread
             self._touch()
             return True
+
+    def _recompute_attached(self) -> None:
+        """Point ``attached`` at the newest thread a live run is on, and never at a dead one."""
+        live = [e.get("thread") for e in self.data.get("active", [])
+                if e.get("thread") and not self.is_dead(str(e.get("thread")))]
+        attached = self.data.get("attached")
+        if attached and not self.is_dead(str(attached)):
+            return
+        self.data["attached"] = live[-1] if live else None
 
     def is_dead(self, thread: str) -> bool:
         with self._lock:
@@ -612,8 +642,11 @@ class Status:
         with self._lock:
             dead = [e for e in self.data.get("dead") or [] if e.get("id") != entry["id"]]
             self.data["dead"] = [entry] + dead
+            for active in self.data.get("active", []):
+                if active.get("thread") == entry["id"]:
+                    active["thread"] = None
             if not entry["id"] or self.data.get("attached") == entry["id"]:
-                self.data["attached"] = None
+                self._recompute_attached()
             self._settle_state()
             self._touch()
         return entry
@@ -994,7 +1027,7 @@ class Seat:
                 # The turn is a real Hermes session; name it so it reads as part of one Talvan thread
                 # in the owner's session list instead of an untitled one-off.
                 if turn.session_id:
-                    self.status.attach(turn.session_id)
+                    self.status.attach(turn.session_id, run=run)
                     rename_session(turn.session_id, f"Talvan · {title} · step {step_no}")
                 try:
                     answer = prompt_mod.parse_answer(turn.text)
