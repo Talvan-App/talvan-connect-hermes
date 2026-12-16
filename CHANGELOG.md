@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.5 — 2026-12-16
+## 0.7.6 — 2026-12-17
 
 The degraded state holds, and one stalled slot no longer speaks for the others (ENG-128).
 
@@ -19,6 +19,29 @@ The degraded state holds, and one stalled slot no longer speaks for the others (
   leaves another slot's thread attached, refuses the dead id and reads `degraded` once
   nothing is in flight; a refusal and a stop written beside an open run keep their state
   through `end_run`, and a stop outranks a dead thread.
+
+What to do: update, then restart the seat when it is idle.
+
+## 0.7.5 — 2026-12-16
+
+A turn lost to the model ends the run failed, with the reason (ENG-109).
+
+- A turn that comes back as a provider refusal — a usage or rate limit, a quota, an
+  overload, an auth error, a raw API error, or a non-zero exit with no tool call — now
+  ends the run failed instead of being posted as a 0-call answer. That holds when the
+  turn used a file or shell tool first and then hit the limit.
+- A turn that posts no Talvan calls while the brief — a review job or a brief file —
+  still expected some now ends the run failed with one plain sentence. A text-only
+  final step fails too, even when the referenced file only mentions a tool name. The
+  calls it missed are named in the record, not in the sentence the issue reads.
+- An ordinary answer that merely starts with an error word — "Status: 500 rows
+  imported, 0 failed.", "Model error handling is now covered by tests." — is still an
+  answer. So is one that names an error and then says how the work went ("Provider
+  error: the fallback retry worked and the run finished."); its text is kept.
+- When the failed ending cannot be recorded, the seat retries with the same reason and
+  then leaves the run open, rather than closing it as answered.
+- `model_error` travels on the failed step and on the ending, so the Talvan runtime
+  marks the turn lost and tells the issue.
 
 What to do: update, then restart the seat when it is idle.
 

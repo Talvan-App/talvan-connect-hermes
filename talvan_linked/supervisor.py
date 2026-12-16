@@ -93,6 +93,15 @@ class OrderExhausted(TurnError):
         self.report = report
 
 
+def _model_error(exc: TurnError) -> Optional[str]:
+    """The ``model_error`` to send when a turn was lost to the model rather than to a person.
+
+    Talvan reads it as "this ending is a model failure" and never records the run as answered
+    (ENG-109). A stop a person or the seat itself asked for is not a model failure.
+    """
+    return str(exc) if exc.kind in ("failed", "no_result", "stalled") else None
+
+
 def _model_reason(exc: TurnError) -> str:
     """Why a model was left, as one of Talvan's codes.
 
@@ -898,7 +907,8 @@ class Seat:
     # -- one turn ----------------------------------------------------------
     def think(self, run: str, ctx: dict, steers: Optional[list] = None,
               results: Optional[list] = None, step_no: int = 0,
-              heartbeat: Optional["Heartbeat"] = None) -> Turn:
+              heartbeat: Optional["Heartbeat"] = None,
+              called_tools: Optional[set[str]] = None) -> Turn:
         """One turn of work, on the model Talvan's order names for this job.
 
         The order is tried first to last (capped at ``thinking.MAX_MODELS``), all sharing one
@@ -1034,6 +1044,39 @@ class Seat:
                              "with no block.")
                     continue
                 if answer.text.strip() or answer.calls:
+                    # A turn with no Talvan block while the brief (review job or brief file) still
+                    # expected Talvan calls is a lost turn, never a finished answer (ENG-109). The
+                    # block is what counts, not how many shell or file tools the turn used before
+                    # it lost the model: half a brief is not an answer either way.
+                    if not answer.calls:
+                        missing = prompt_mod.expected_calls(ctx, called_tools)
+                        if missing:
+                            exc = TurnError(
+                                "the turn made no Talvan calls, so the rest of the brief did not run",
+                                stderr=turn.stderr,
+                                code=turn.exit_code,
+                                partial="",
+                                kind="failed",
+                                usage=turn.usage,
+                            )
+                            # Tool names belong in the record, never in the sentence the issue reads.
+                            record("turn.missing_calls", run=run, step=step_no, expected=missing,
+                                   called=sorted(called_tools))
+                            if not order or asked is None:
+                                raise _stop_error(exc, asked, ran_model=True) from None
+                            attempt_usage = (thinking.usage_report(turn.usage, models, asked, turn.duration_ms)
+                                             if turn.usage else {})
+                            attempts.append(attempt_usage or thinking.unknown_usage(turn.duration_ms))
+                            switches.append(thinking.Switch(left=asked, reason="error"))
+                            log.warning("run %s: %s made no calls while the brief expected %s; %s",
+                                        run, asked.name, ", ".join(missing[:4]),
+                                        "moving to the next model in the order" if has_next
+                                        else "no other model in the order")
+                            record("model.left", run=run, step=step_no, model=asked.model,
+                                   provider=asked.provider, reason="error",
+                                   error=str(exc)[:300])
+                            last_error = exc
+                            break
                     prior = list(attempts)
                     if not thinking.usage_report(turn.usage, models, asked, turn.duration_ms):
                         prior.append(thinking.unknown_usage())
@@ -1198,7 +1241,7 @@ class Seat:
     # -- one run -----------------------------------------------------------
     def _fail_turn(self, run: str, exc: TurnError, session: dict,
                    report: Optional[thinking.StepReport] = None,
-                   ctx: Optional[dict] = None) -> None:
+                   ctx: Optional[dict] = None) -> bool:
         """A turn that could not finish: post what it produced, then say why it stopped.
 
         The answer, the reasoning and the list of changes are the expensive part; the issue's
@@ -1206,13 +1249,20 @@ class Seat:
         that already spent tokens or switched models — goes as the next step with
         ``outcome="failed"``, and ``/end {error}`` fails the session if the step did not already
         close it. What the turn cost and which models were left go on that same step: the models
-        ran and were paid for, so the month's spend counts them.
+        ran and were paid for, so the month's spend counts them. Model/provider failures also carry
+        ``model_error`` so Talvan never closes the run as answered and tells the issue (ENG-109).
         """
         if report is None and exc.usage:
             report = thinking.StepReport(
                 usage=thinking.usage_report(exc.usage, thinking.models_of(ctx)))
         text = (exc.partial or "").strip()
-        has_report = bool(report and (report.usage or report.route))
+        has_spend = bool(report and report.usage and (
+            report.usage.get("cost_usd") or report.usage.get("input_tokens")
+            or report.usage.get("output_tokens")
+        ))
+        has_report = bool(report and (report.route or has_spend))
+        model_err = _model_error(exc)
+        record("turn.failed", run=run, failure_kind=exc.kind, error=str(exc)[:300])
         if text or has_report:
             step_no = int(session.get("steps") or 0) + 1
             if text:
@@ -1228,20 +1278,27 @@ class Seat:
                     usage=(report.usage or None) if report else None,
                     route=(report.route or None) if report else None,
                     note=(report.note or None) if report else None,
-                    outcome="failed")
+                    outcome="failed",
+                    model_error=model_err)
                 self.status.bump("steps")
                 self.status.update_run(run, last_step_at=now_iso(),
-                                       session_state=out.get("state") or "working")
+                                       session_state=out.get("state") or "failed")
                 if out.get("done"):
                     self.status.update_run(run, last_error=str(exc))
-                    return  # the step and its reason are on the trace
             except TalvanError as stop:
                 log.warning("run %s: could not post the stopped turn's work: %s", run, stop.message)
+        # The run is given back even when the step above closed it: the ending still carries the
+        # reason and model_error, so nothing reads the trace as answered.
         self.status.update_run(run, last_error=str(exc))
         try:
-            self.client.end(run, error=str(exc))  # type: ignore[union-attr]
+            self.client.end(run, error=str(exc), model_error=model_err)  # type: ignore[union-attr]
+            return True
+        except RunClosed:
+            # Someone else's ending already closed it; the failure is on the trace.
+            return True
         except TalvanError as stop:
             log.debug("end %s with an error: %s", run, stop.message)
+            return False
 
     def _refuse(self, run: str, ctx: dict, session: dict, refusal: dict) -> None:
         """A wake from someone who is not the owner: nothing runs, and nobody is left guessing.
@@ -1284,8 +1341,11 @@ class Seat:
         self._register_heartbeat(hb)
         hb.start()
         results: Optional[list] = None
+        called_tools: set[str] = set()
         session_state = ""
         steps = 0
+        ended_early = False
+        lost_error: Optional[TurnError] = None
         try:
             ctx = self.context(run)
             session = ctx.get("session") or {}
@@ -1310,14 +1370,18 @@ class Seat:
                     break
                 try:
                     turn = self.think(run, ctx, steers=hb.take_steers(), results=results,
-                                      step_no=steps, heartbeat=hb)
+                                      step_no=steps, heartbeat=hb, called_tools=called_tools)
                 except TurnError as exc:
                     if hb.cancel_event.is_set():
                         log.info("run %s: the turn was stopped (%s)", run, hb.cancel_reason)
                         return
                     log.error("run %s: %s", run, exc)
-                    self._fail_turn(run, exc, session, report=getattr(exc, "report", None),
-                                    ctx=ctx)
+                    ended_early = self._fail_turn(run, exc, session,
+                                                  report=getattr(exc, "report", None), ctx=ctx)
+                    # If the failed ending did not land, the run is retried with the same reason
+                    # below, never closed as a plain end (which would read as answered).
+                    lost_error = exc
+                    session_state = "failed"
                     return
                 answer = turn.answer
                 step_no = int(session.get("steps") or 0) + 1
@@ -1327,6 +1391,10 @@ class Seat:
                                               usage=turn.report.usage or None,
                                               route=turn.report.route or None,
                                               note=turn.report.note or None)
+                for call in answer.calls:
+                    name = str(call.get("name") or "").strip()
+                    if name:
+                        called_tools.add(name)
                 record("step.posted", run=run, step=step_no, chars=len(answer.text),
                        model=turn.report.usage.get("model"),
                        cost_usd=turn.report.usage.get("cost_usd"),
@@ -1365,10 +1433,22 @@ class Seat:
             record("run.ended", run=run, steps=steps, session_state=session_state,
                    cancelled=hb.cancel_reason)
             self.status.end_run(run)
-            try:
-                self.client.end(run)
-            except TalvanError as exc:
-                log.debug("end %s: %s", run, exc.message)
+            if not ended_early:
+                if lost_error is not None:
+                    # A model failure that has not been recorded yet: one more try with the same
+                    # reason and model_error, and if that fails too, leave the run open so Talvan
+                    # can fail it. A plain end here would read as answered (ENG-109).
+                    try:
+                        self.client.end(run, error=str(lost_error),
+                                        model_error=_model_error(lost_error))  # type: ignore[union-attr]
+                    except TalvanError as exc:
+                        log.warning("run %s: could not record the failed ending (%s); leaving the "
+                                    "run open rather than closing it as answered", run, exc.message)
+                else:
+                    try:
+                        self.client.end(run)
+                    except TalvanError as exc:
+                        log.debug("end %s: %s", run, exc.message)
 
     # -- one run per thread ------------------------------------------------
     def _spawn(self, run: str) -> None:
@@ -1409,7 +1489,8 @@ class Seat:
     def _end_with_error(self, run: str, exc: Optional[BaseException]) -> None:
         try:
             if isinstance(exc, TurnError):
-                self.client.end(run, error=str(exc))  # type: ignore[union-attr]
+                self.client.end(run, error=str(exc),
+                                model_error=_model_error(exc))  # type: ignore[union-attr]
             else:
                 self.client.end(run)  # type: ignore[union-attr]
         except TalvanError:
