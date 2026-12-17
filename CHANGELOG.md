@@ -27,7 +27,70 @@ What to do: update. A seat already running keeps its old code until it restarts,
 so this release only takes effect from the next start — after it, the next update
 applies itself.
 
+## 0.7.6 — 2026-12-17
 
+The degraded state holds, and one stalled slot no longer speaks for the others (ENG-128).
+
+- `Status.set` settles `state` from the facts on every write. The poll loop wrote `idle` when
+  a pause ended, which overwrote `degraded` while dead threads were still on the record, so
+  the local line and Talvan briefly read quiet again. A person's or the API's verdict
+  (`paused`, `refused`, `error`, `stopped`, `no_token`) still wins, and wins over a run in
+  flight too: a refusal or stop written while another slot was open used to read `working`
+  and then fall to `idle`, losing the verdict.
+- `attached` used to be a single field every slot wrote and cleared. A stall in one slot now
+  drops only that run's thread and repoints `attached` at the newest thread a live run is on,
+  so the other runs stay attached and are never reported as unattached.
+- Each `active` entry carries the `thread` it is on, so the status file says which run held a
+  thread rather than only which thread was newest.
+- Tests: a pause resumes into `degraded` while a dead thread is on record; one slot stalling
+  leaves another slot's thread attached, refuses the dead id and reads `degraded` once
+  nothing is in flight; a refusal and a stop written beside an open run keep their state
+  through `end_run`, and a stop outranks a dead thread.
+
+What to do: update, then restart the seat when it is idle.
+
+## 0.7.5 — 2026-12-16
+
+A turn lost to the model ends the run failed, with the reason (ENG-109).
+
+- A turn that comes back as a provider refusal — a usage or rate limit, a quota, an
+  overload, an auth error, a raw API error, or a non-zero exit with no tool call — now
+  ends the run failed instead of being posted as a 0-call answer. That holds when the
+  turn used a file or shell tool first and then hit the limit.
+- A turn that posts no Talvan calls while the brief — a review job or a brief file —
+  still expected some now ends the run failed with one plain sentence. A text-only
+  final step fails too, even when the referenced file only mentions a tool name. The
+  calls it missed are named in the record, not in the sentence the issue reads.
+- An ordinary answer that merely starts with an error word — "Status: 500 rows
+  imported, 0 failed.", "Model error handling is now covered by tests." — is still an
+  answer. So is one that names an error and then says how the work went ("Provider
+  error: the fallback retry worked and the run finished."); its text is kept.
+- When the failed ending cannot be recorded, the seat retries with the same reason and
+  then leaves the run open, rather than closing it as answered.
+- `model_error` travels on the failed step and on the ending, so the Talvan runtime
+  marks the turn lost and tells the issue.
+
+What to do: update, then restart the seat when it is idle.
+
+## 0.7.4 — 2026-12-16
+
+A thread that stops making progress is stopped, marked dead, and shown (ENG-128).
+
+- A stall used to hand the run to the next model on the same thread, so the seat kept
+  driving a thread that was never coming back and read `idle` while it did. A stall now
+  ends the run failed with a plain reason ("The thread stopped making progress for 10
+  minutes, so the seat stopped it… ask again and it starts on a fresh thread"). A model
+  that refuses or is out of usage still hands over to the next model in the order.
+- The thread a stalled turn was on is recorded dead in the status file — id, time,
+  reason, run and model — and `thread.dead` goes on `events.jsonl`. The seat never
+  attaches to a dead id again; the next wake opens a fresh thread.
+- `hermes talvan status` reads `degraded: N stalled threads (id, …)` while any thread is
+  dead, instead of `idle`, and the dead entries are listed under `--verbose`. The state
+  is decided in one place, so the local line and Talvan read the same record.
+- The stream's `session_id` is kept on a turn's error, so a turn that goes quiet after it
+  started still leaves the id of the thread it was on.
+
+What to do: update, then restart the seat when it is idle.
 
 ## 0.7.3 — 2026-12-14
 
