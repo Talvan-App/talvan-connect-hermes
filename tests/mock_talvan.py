@@ -26,12 +26,18 @@ class MockTalvan:
         self.heartbeat_bodies: list[dict] = []
         self.ended: list[str] = []
         self.ended_bodies: list[dict] = []
+        # Make the next `end` attempts fail, so a test can prove a run is never closed as a plain
+        # answer when its failed ending cannot be recorded (ENG-109).
+        self.end_failures = 0
         self.resumed = 0
         self.work_failures: list[tuple[int, str]] = []
         # A test may hold the next /work answer until it has staged a stop (the
         # wake-arrives-while-stopping race): set `work_gate`; `work_waiting` goes
         # up once the request is in and blocked on it.
         self.work_gate: Optional[threading.Event] = None
+        # Let this many /work requests through before the gate blocks later ones (a seat with
+        # two slots: one run claimed and working, the other sitting in an open long-poll).
+        self.work_gate_skip = 0
         self.work_waiting = threading.Event()
         self.started: list[dict] = []
         self.receipts: dict[str, dict] = {}
@@ -56,7 +62,8 @@ class MockTalvan:
                       run_id: Optional[str] = None, session_id: Optional[str] = None,
                       ask_held: bool = False, asker_id: str = "usr_1",
                       asker_name: str = "Priya", models: Optional[list] = None,
-                      routes: Optional[dict] = None) -> dict:
+                      routes: Optional[dict] = None,
+                      origin: Optional[dict] = None) -> dict:
         self._queued_seq += 1
         n = self._queued_seq
         session_id = session_id or ("ags_test" if n == 1 else f"ags_test_{n}")
@@ -67,7 +74,7 @@ class MockTalvan:
             "steps": steps,
             "state": "working",
             "product": "tracker",
-            "origin": {"kind": "tracker_issue", "issue_id": "iss_1", "label": "ENG-412"},
+            "origin": origin if origin is not None else {"kind": "tracker_issue", "issue_id": "iss_1", "label": "ENG-412"},
             "state_reason": None,
             "asked_by": asker_id,
             "asker_name": asker_name,
@@ -214,8 +221,14 @@ class MockTalvan:
                     return
                 body = self._body()
                 if self.path == "/v1/ai-agent-runtime/work" and mock.work_gate is not None:
-                    mock.work_waiting.set()
-                    mock.work_gate.wait(timeout=10)
+                    allowed = False
+                    with mock.lock:
+                        if mock.work_gate_skip > 0:
+                            mock.work_gate_skip -= 1
+                            allowed = True
+                    if not allowed:
+                        mock.work_waiting.set()
+                        mock.work_gate.wait(timeout=10)
                 with mock.lock:
                     mock.requests.append(("POST", self.path, body))
                     if self.path == "/v1/ai-agent-runtime/work":
@@ -263,8 +276,16 @@ class MockTalvan:
                         if verb == "end":
                             mock.ended.append(run_id)
                             mock.ended_bodies.append(body)
+                            if mock.end_failures > 0:
+                                mock.end_failures -= 1
+                                return self._json(503, {"error": "temporarily unavailable"})
+                            session = mock._session(run_id)
+                            err = (body.get("error") or body.get("model_error") or "").strip()
+                            if err and session.get("state") in ("queued", "working"):
+                                session["state"] = "failed"
+                                session["state_reason"] = err
                             mock.runs.pop(run_id, None)
-                            return self._json(200, {"ok": True})
+                            return self._json(200, {"ok": True, **({"failed": True} if err else {})})
                         if verb == "steps":
                             return self._json(*mock.apply_step(run_id, body))
                 return self._json(404, {"error": "not found"})
@@ -316,7 +337,8 @@ class MockTalvan:
         self.steps.append({"run": run_id, "step": step, "text": body.get("text") or "",
                            "calls": calls, "note": body.get("note"),
                            "usage": body.get("usage"), "route": body.get("route"),
-                           "outcome": body.get("outcome")})
+                           "outcome": body.get("outcome"),
+                           "model_error": body.get("model_error")})
         session["steps"] = step
         results = []
         for call in calls:
@@ -327,8 +349,10 @@ class MockTalvan:
                             "output": {"call": name, "echo": call.get("input")}})
         if not calls:
             outcome = str(body.get("outcome") or "").strip().lower()
-            if outcome in ("failed", "error"):
+            model_error = str(body.get("model_error") or "").strip()
+            if model_error or outcome in ("failed", "error"):
                 session["state"] = "failed"
+                session["state_reason"] = model_error or (body.get("text") or "")[:200]
             elif outcome in ("time_limit", "timeout", "timed_out"):
                 session["state"] = "stopped"
             else:

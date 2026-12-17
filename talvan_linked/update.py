@@ -20,7 +20,6 @@ only when nothing is in flight.
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 import threading
 from datetime import datetime, timezone
@@ -77,13 +76,6 @@ def fingerprint(root: Optional[Path] = None) -> str:
     return digest.hexdigest()[:16]
 
 
-def check_seconds(default: float = 5.0) -> float:
-    try:
-        return max(1.0, float(os.environ.get("TALVAN_UPDATE_CHECK_SECONDS") or default))
-    except (TypeError, ValueError):
-        return default
-
-
 class UpdateWatcher(threading.Thread):
     """Watches the plugin tree and reports a change once the seat is free.
 
@@ -98,7 +90,7 @@ class UpdateWatcher(threading.Thread):
                  on_pending: Optional[Callable[[dict], None]] = None,
                  on_cleared: Optional[Callable[[], None]] = None,
                  baseline: Optional[str] = None,
-                 interval: Optional[float] = None,
+                 interval: float,
                  root: Optional[Path] = None) -> None:
         super().__init__(name="talvan-update-watch", daemon=True)
         self.is_free = is_free
@@ -114,7 +106,7 @@ class UpdateWatcher(threading.Thread):
         self.root = Path(root or ROOT)
         self.baseline = baseline if baseline is not None else fingerprint(self.root)
         self.version = plugin_version(self.root)
-        self.interval = float(interval if interval is not None else check_seconds())
+        self.interval = float(interval)
         self.pending: Optional[dict] = None
         self.stop_event = threading.Event()
 

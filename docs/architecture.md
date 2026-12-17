@@ -131,8 +131,8 @@ inside each run. The mono copy is deleted in the same change; mono keeps the wir
 
 | symptom | where it is handled |
 | --- | --- |
-| model fails or goes quiet while an order has a next model | `supervisor.think` moves to the next model in `routes.order` and reports which model was left and why in `route` (and `note` when more than one) |
-| turn silent for 180 s / no first event in 600 s | `hermes_turn.py` kills the child; if another model is in the order `supervisor.think` moves on, otherwise `supervisor._fail_turn` posts what it wrote and names the reason |
+| model fails while an order has a next model | `supervisor.think` moves to the next model in `routes.order` and reports which model was left and why in `route` (and `note` when more than one) |
+| turn silent for 180 s / no first event in 600 s | `hermes_turn.py` kills the child and names the thread it was on; the thread is dead, not slow, so `supervisor.think` never hands it to the next model. `Status.mark_dead` records it (`dead`: id, time, reason), drops it from the run's `active.thread` and repoints `attached` at a live thread (or none), the run ends failed with a plain reason, and the next wake opens a fresh thread. `Status.set` settles `state` from the facts, so a resumed pause cannot write `idle` over a degraded pool; `status` reads `degraded: N stalled threads` until the seat restarts (ENG-128) |
 | turn over the hard ceiling | `turn_timeout_seconds` |
 | gateway restart mid-turn | the run is given back; the next wake re-attaches and resumes at the last committed step |
 | second supervisor starts | `flock` makes it wait; `status` shows the holder |

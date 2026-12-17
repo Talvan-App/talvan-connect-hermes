@@ -22,6 +22,38 @@ def test_idle_panel_answers_is_it_running_who_can_ask_what_needs_me():
     assert "personal_agent" not in text, "no settings names in a human screen"
 
 
+def test_a_dead_thread_reads_as_degraded_with_its_id_not_as_idle():
+    """ENG-128: a seat that lost a thread is degraded, and the line names the thread."""
+    text = "\n".join(guide.status_lines(
+        version="0.7.5",
+        status={"state": "degraded", "pid": 7, "dead": [
+            {"id": "thread-9f2c", "run": "agr_1", "at": "2026-12-16T01:00:00+00:00",
+             "reason": "stalled", "minutes": 10}]},
+        alive=True, settings=settings()))
+    assert "degraded: 1 stalled thread (thread-9f2c)" in text
+    assert "Running — idle" not in text, "a seat with a dead thread must not read quiet"
+
+
+def test_two_dead_threads_are_counted_and_an_unnamed_one_falls_back_to_its_run():
+    text = "\n".join(guide.status_lines(
+        version="0.7.5",
+        status={"state": "degraded", "pid": 7, "dead": [
+            {"id": "thread-a", "run": "agr_1", "reason": "stalled"},
+            {"id": "", "run": "agr_2", "reason": "stalled"}]},
+        alive=True, settings=settings()))
+    assert "degraded: 2 stalled threads (thread-a, run agr_2)" in text
+
+
+def test_a_stopped_seat_still_names_the_threads_it_lost():
+    text = "\n".join(guide.status_lines(
+        version="0.7.5",
+        status={"state": "stopped", "pid": 7,
+                "dead": [{"id": "thread-b", "run": "agr_3", "reason": "stalled"}]},
+        alive=False, settings=settings()))
+    assert "Stopped" in text
+    assert "thread-b" in text
+
+
 def test_a_stopped_seat_points_at_start():
     text = "\n".join(guide.status_lines(
         version="0.6.0", status={"state": "working", "pid": 7},

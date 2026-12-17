@@ -57,6 +57,31 @@ def other_people(settings: Settings) -> str:
     return "are refused; only you can use it"
 
 
+def dead_thread_label(entry: dict) -> str:
+    """One dead thread, named by its id, or by the run when the turn never got an id."""
+    thread = str(entry.get("id") or "").strip()
+    if thread:
+        return _short(thread, 40)
+    run = str(entry.get("run") or "").strip()
+    return f"run {_short(run, 36)}" if run else "an unnamed thread"
+
+
+def dead_thread_line(status: dict) -> str:
+    """`degraded: N stalled threads (id, id)`, or empty when nothing has stalled.
+
+    A seat that lost a thread is not idle: it is degraded, and the ids are how a person finds
+    what it was working on.
+    """
+    dead = [e for e in status.get("dead") or [] if isinstance(e, dict)]
+    if not dead:
+        return ""
+    count = len(dead)
+    names = ", ".join(dead_thread_label(entry) for entry in dead[:5])
+    if count > 5:
+        names += f", +{count - 5} more"
+    return f"degraded: {count} stalled thread{'s' if count != 1 else ''} ({names})"
+
+
 def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
                  pending: int = 0, drafts: int = 0, verbose: bool = False) -> list[str]:
     lines = [f"Talvan Connect {version}", ""]
@@ -79,13 +104,21 @@ def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
             lines.append(f"  Stopped {stopped}.")
         elif state and state != "unknown":
             lines.append(f"Last state: {state}")
+        degraded = dead_thread_line(status)
+        if degraded:
+            lines.append(_short(degraded.capitalize(), 110))
         lines += ["", "Start it: hermes talvan start"]
     else:
+        degraded = dead_thread_line(status)
         if state == "working":
             task = _short(status.get("task"), 70)
             step = status.get("steps")
             lines.append("Running — working" + (f" on “{task}”" if task else "")
                          + (f", step {step}" if step else "") + ".")
+            if degraded:
+                lines.append(f"  {degraded}")
+        elif state == "degraded" or (state == "idle" and degraded):
+            lines.append(f"Running — {degraded or 'degraded'}.")
         elif state == "idle":
             lines.append("Running — idle. You can message it in Talvan.")
         else:
@@ -130,5 +163,9 @@ def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
                 lines.append(f"  {key:18} {value}")
         for row in status.get("active") or []:
             lines.append(f"  active             {row.get('run') or '?'} {_short(row.get('task'), 60)}")
+        for entry in status.get("dead") or []:
+            lines.append(f"  dead               {dead_thread_label(entry)} "
+                         f"{entry.get('reason') or 'stalled'} {entry.get('at') or ''}"
+                         f"  (run {entry.get('run') or '?'})")
     return lines
 

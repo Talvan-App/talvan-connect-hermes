@@ -361,6 +361,7 @@ class ClaimsTheRestartInOneStep(unittest.TestCase):
         self.assertTrue(self.seat._stopping)
         self.assertIn("restarting onto 0.7.4", self.seat._stopping_reason)
         self.assertEqual(self.seat._restart_onto["to_version"], "0.7.4")
+        self.assertIsNotNone(self.seat._stop_deadline, "one deadline is armed for the stop")
 
     def test_a_seat_that_is_already_stopping_does_not_come_back(self):
         self.seat._on_signal(15)
@@ -563,6 +564,44 @@ class StoppedMidRun(SeatCase):
         self.assertIn("signal 15", error)
         self.assertIn("last step it posted was saved", error)
         self.assertNotIn("nothing was written", error)
+
+
+class StopWithPollOpen(SeatCase):
+    """A stop must not wait out an open long-poll and then overrun launchd's 30 s (ENG-105)."""
+
+    def test_a_stop_with_a_poll_open_and_a_run_in_flight_fits_the_budget(self):
+        self.mock.queue_session("Read ENG-105 and fix it")
+        self.answers("This turn is meant to be cancelled.")
+        os.environ["TALVAN_FAKE_SLEEP"] = "30"
+        self.mock.work_gate = threading.Event()
+        self.mock.work_gate_skip = 1  # first poll claims the run; second sits open
+        seat = self.seat(concurrency=2, wait_seconds=25, stop_grace_seconds=1,
+                         turn_timeout_seconds=60)
+        runner = threading.Thread(target=seat.run_forever, daemon=True)
+        runner.start()
+        try:
+            self.assertTrue(self.mock.work_waiting.wait(timeout=10),
+                            "the second slot never sat in a long-poll")
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                if (supervisor.read_status() or {}).get("state") == "working":
+                    break
+                time.sleep(0.05)
+            self.assertEqual((supervisor.read_status() or {}).get("state"), "working")
+            started = time.monotonic()
+            seat._on_signal(15)
+            runner.join(timeout=10)
+            elapsed = time.monotonic() - started
+        finally:
+            seat.stop_event.set()
+            self.mock.work_gate.set()
+            runner.join(timeout=10)
+        self.assertFalse(runner.is_alive(), "the stop did not finish")
+        # grace 1 s + join reserve 5 s = 6 s; an uninterruptible 25 s poll would be far past it.
+        self.assertLess(elapsed, 6.0, "the stop waited out the long-poll past its budget")
+        error = self.mock.ended_bodies[-1].get("error") or ""
+        self.assertIn("signal 15", error)
+        self.assertIn("nothing was written", error)
 
 
 class GraceFitsTheBootAgent(unittest.TestCase):

@@ -1,9 +1,9 @@
 # Changelog
 
-## 0.7.4 — 2026-12-14
+## 0.7.7 — 2026-12-18
 
-A plugin update no longer stops the seat mid-ask, and a stopped seat reads as
-stopped (ENG-105).
+A plugin update waits for the ask in flight, the seat comes back by itself, and a
+stopped seat reads stopped (ENG-105).
 
 - An update that lands while a run is working waits. The seat records it, keeps
   driving on the code it loaded, and only when the run has ended does it restart
@@ -12,8 +12,10 @@ stopped (ENG-105).
   restarts.
 - A stop (a signal, `hermes talvan restart`, an update) gives the run in flight up
   to `stop_grace_seconds` (20) to land the step it is on, instead of cancelling it
-  the moment the signal arrives. A run that still cannot finish is given back with
-  a plain reason; it is never closed as if it had answered.
+  the moment the signal arrives. An open long-poll returns at once, and the drain
+  and join share one deadline under launchd's 30 s `ExitTimeOut`. A run that still
+  cannot finish is given back with a plain reason; it is never closed as if it
+  had answered.
 - `state` reads `stopped`, never `idle`, whenever the process is down, with
   `stopped_at` and `stop_reason`. The status line says `Stopped at 21:22 on 11 Dec:
   signal 15.` instead of `Last state: idle`. A seat started by hand logs that
@@ -24,6 +26,8 @@ stopped (ENG-105).
 What to do: update. A seat already running keeps its old code until it restarts,
 so this release only takes effect from the next start — after it, the next update
 applies itself.
+
+
 
 ## 0.7.3 — 2026-12-14
 
