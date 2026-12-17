@@ -55,6 +55,7 @@ itself off as the seat's own words.
 | `release.py` | the disclosure decision (`send`/`summarise`/`hold`/`deflect`) | a pure function, deliberately small, shared by the seat and the brief |
 | `secrets.py` | token resolution and redaction | one order, one place to audit |
 | `boot.py` | launchd job | macOS-only packaging, must not leak into the loop |
+| `update.py` | the fingerprint of the plugin tree, and the watcher that reports a change once no run is in flight | an update is somebody else's job; when the seat starts running it is this file's (ENG-105) |
 | `guide.py` | the status panel and the words setup uses | the human screen is pinned by tests, separate from argv parsing |
 | `cli.py` / `tool.py` | `hermes talvan …`, `/talvan`, `talvan_status` | operator surface; read-only except `setup`, `start`, `stop`, `restart`, `run`, `token`, `ask` |
 
@@ -139,12 +140,17 @@ inside each run. The mono copy is deleted in the same change; mono keeps the wir
 | token revoked | `protocol` classifies 401/403, the seat parks loudly instead of spinning |
 | seat paused in Talvan | `403 agent_paused`, wait 60 s, keep the process |
 | crash | `GET /runs` on start re-attaches open runs |
+| the plugin's own code changes on disk, mid-run | `update.UpdateWatcher` records it as pending; the run keeps the modules it loaded and finishes; `Seat._restart_for_update` re-execs onto the new code when nothing is in flight (ENG-105) |
+| a stop (signal, restart, update) with a run in flight | `Seat._drain_workers` gives it `stop_grace_seconds` to land its step, then cancels it; `Seat._end_stopped` gives the run back with a plain reason so it never reads as answered (ENG-105) |
+| the process is gone (killed, crashed) | `supervisor.effective_status` reads `stopped` with the time and why, never the `idle` the dead process left behind |
 | a reply that must not leave | `release.py`, `gate_release`, drafts |
 
 ## What is deliberately absent
 
 - No runtime dependencies. The plugin runs inside someone else's Hermes process.
-- No telemetry, no update check, no second network destination.
+- No telemetry, no network update check, no second network destination.
 - No self-updater. Users move forward through `hermes plugins update` and the
-  catalog pin.
-- No background threads beyond the heartbeat and the turn's own process.
+  catalog pin. The seat does notice its own tree changing and restarts onto it once
+  nothing is in flight (`update.py`), but it never fetches or installs anything.
+- No background threads beyond the heartbeat, the turn's own process and the update
+  watcher.

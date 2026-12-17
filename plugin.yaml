@@ -1,5 +1,5 @@
 name: talvan-linked-seat
-version: "0.7.6"
+version: "0.7.7"
 label: Talvan Connect
 manifest_version: 2
 description: Run a Talvan agent seat on this machine — one outbound long-poll and a 25 s heartbeat per concurrent run, and a real Hermes turn per wake. Talvan keeps the work and the record; this machine does the thinking.
@@ -59,11 +59,21 @@ config_schema:
     default: 12
     label: Max steps per wake
     description: "Safety stop for a wake that keeps asking Talvan to act."
+  stop_grace_seconds:
+    type: int
+    default: 20
+    label: Stop grace
+    description: "How long a run in flight gets to land its step when the seat stops (TALVAN_STOP_GRACE). launchd kills the job at 30 s, so this stays under 25."
   concurrency:
     type: int
     default: 4
     label: Concurrent runs
     description: "How many runs this seat drives at once (1-32). Each slot holds its own long-poll and its own heartbeat, so a long turn in one slot never delays a claim in another."
+  update_check_seconds:
+    type: int
+    default: 5
+    label: Update check seconds
+    description: "How often the seat looks at its own plugin tree for a change on disk (TALVAN_UPDATE_CHECK_SECONDS). An update found mid-run is applied when the run ends."
   model:
     type: str
     default: ""

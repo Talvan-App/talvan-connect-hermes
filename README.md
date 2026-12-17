@@ -95,12 +95,21 @@ Environment=HERMES_HOME=%h/.hermes
 
 ```bash
 hermes plugins update talvan-linked-seat
-hermes talvan restart            # refuses while a run is working; --force to stop it
 ```
 
 Settings in `plugins.entries.talvan-linked-seat` and everything under
-`plugin-data/talvan-linked-seat/` survive an update. The running supervisor keeps
-the code it started with, so update when the seat is idle (`hermes talvan`).
+`plugin-data/talvan-linked-seat/` survive an update.
+
+An update no longer has to be timed around a run. The seat watches its own plugin
+tree; when the files change, the run in flight keeps the code it started on and
+finishes, and the seat then restarts itself onto the new code — same pid, nothing
+to press. `hermes talvan status` shows `Update waiting` while a run is still
+working. `hermes talvan restart` still exists for settings, and still refuses
+while a run is working (`--force` to stop it).
+
+A seat that stops — for an update, a restart, or a crash — says so: the status
+line reads `Stopped` with the time and why, instead of the `idle` an exiting
+process used to leave behind.
 
 ## Personal agents: only the owner's asks run
 
@@ -302,6 +311,8 @@ Secrets go to the profile's `.env`, never `config.yaml`.
 | `turn_idle_seconds` | 180 | stop a turn after this long with no stream event |
 | `turn_first_event_seconds` | 600 | how long a cold model load may take to send its first event |
 | `max_steps_per_wake` | 12 | safety stop for a wake that keeps asking for actions |
+| `stop_grace_seconds` | 20 | how long a run in flight gets to land its step when the seat stops; kept under launchd's 30 s kill |
+| `update_check_seconds` | 5 | how often the seat looks for a change to its own code on disk |
 | `concurrency` | 4 | runs driven at once; each holds its own long-poll and heartbeat |
 | `model` / `provider` | empty | fallback when Talvan sends no model order for the job; empty inherits the profile's default |
 | `toolsets` | empty | `-t` for the turn |
@@ -319,7 +330,8 @@ Secrets go to the profile's `.env`, never `config.yaml`.
 
 Environment overrides: `TALVAN_API_BASE`, `TALVAN_WAIT_SECONDS`,
 `TALVAN_HEARTBEAT_SECONDS`, `TALVAN_TURN_TIMEOUT`, `TALVAN_TURN_IDLE`,
-`TALVAN_TURN_FIRST_EVENT`, `TALVAN_MAX_STEPS`, `TALVAN_CONCURRENCY`, `TALVAN_TURN_MODEL`,
+`TALVAN_TURN_FIRST_EVENT`, `TALVAN_MAX_STEPS`, `TALVAN_STOP_GRACE`,
+`TALVAN_UPDATE_CHECK_SECONDS`, `TALVAN_CONCURRENCY`, `TALVAN_TURN_MODEL`,
 `TALVAN_TURN_PROVIDER`, `TALVAN_TURN_TOOLSETS`, `TALVAN_TURN_CWD`,
 `TALVAN_PERSONAL_AGENT`, `TALVAN_OWNER_ID`, `TALVAN_OWNER_NAMES`,
 `TALVAN_OWNER_DISPLAY_NAME`, `TALVAN_LABELS_DB`, `TALVAN_RELEASE_MODE`,

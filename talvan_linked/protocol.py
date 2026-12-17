@@ -7,8 +7,10 @@ from the session, and every tool call runs on Talvan's side.
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -128,6 +130,12 @@ class Client:
         self.base = base.rstrip("/")
         self.token = token
         self.timeout = timeout
+        # The long-poll is the one request a stop must be able to interrupt: it can sit open
+        # for up to 25 s, and launchd kills the job at 30 s. `cancel_work` closes this
+        # connection from the thread that asked the seat to stop (ENG-105).
+        self._work_lock = threading.RLock()
+        self._work_conn: Optional[http.client.HTTPConnection] = None
+        self._work_cancel: Optional[threading.Event] = None
 
     # -- plumbing ---------------------------------------------------------
     def _url(self, path: str) -> str:
@@ -222,11 +230,87 @@ class Client:
         return data or {}
 
     def work(self, wait_seconds: int = 25) -> Optional[dict]:
-        """Long-poll. ``None`` on 204 (nothing due)."""
-        _, data = self._post("/v1/ai-agent-runtime/work",
-                             {"wait_seconds": max(1, min(25, int(wait_seconds)))},
-                             timeout=max(45, wait_seconds + 30))
-        return data
+        """Long-poll. ``None`` on 204 (nothing due), or when a stop cancels it.
+
+        Unlike the other calls this uses an explicit connection so ``cancel_work`` can shut
+        the socket down and make a stop return at once instead of waiting out the poll
+        (ENG-105). A cancelled poll is not a network error: the caller is already stopping.
+        """
+        parsed = urllib.parse.urlsplit(self.base)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            _, data = self._post("/v1/ai-agent-runtime/work",
+                                 {"wait_seconds": max(1, min(25, int(wait_seconds)))},
+                                 timeout=max(45, wait_seconds + 30))
+            return data
+        wait = max(1, min(25, int(wait_seconds)))
+        payload = json.dumps({"wait_seconds": wait}).encode("utf-8")
+        timeout = max(45, wait_seconds + 30)
+        cancel = threading.Event()
+        cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        conn = cls(parsed.hostname, parsed.port, timeout=timeout)
+        path = (parsed.path.rstrip("/") if parsed.path and parsed.path != "/" else "") \
+            + "/v1/ai-agent-runtime/work"
+        headers = {
+            "authorization": f"Bearer {self.token}",
+            "accept": "application/json",
+            "content-type": "application/json",
+            "user-agent": "hermes-talvan-linked-seat/0.1",
+        }
+        with self._work_lock:
+            self._work_cancel = cancel
+        try:
+            conn.connect()
+            with self._work_lock:
+                self._work_conn = conn
+            if cancel.is_set():
+                return None
+            conn.request("POST", path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+            if status < 200 or status >= 300:
+                raise classify(status, raw.decode("utf-8", "replace"))
+            if status == 204 or not raw:
+                return None
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError as exc:
+                raise Transient(0, f"Talvan did not answer with JSON: {exc}") from None
+            return data
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            if cancel.is_set():
+                return None
+            reason = getattr(exc, "reason", exc)
+            raise Transient(0, f"could not reach Talvan at {self.base}: {reason}") from None
+        finally:
+            with self._work_lock:
+                if self._work_conn is conn:
+                    self._work_conn = None
+                if self._work_cancel is cancel:
+                    self._work_cancel = None
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def cancel_work(self) -> None:
+        """Make an open long-poll return as soon as the stop has been asked for (ENG-105)."""
+        with self._work_lock:
+            conn = self._work_conn
+            cancel = self._work_cancel
+            if cancel is not None:
+                cancel.set()
+            sock = getattr(conn, "sock", None) if conn is not None else None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def open_runs(self) -> list[dict]:
         _, data = self._get("/v1/ai-agent-runtime/runs", timeout=20)

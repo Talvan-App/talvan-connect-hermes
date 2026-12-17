@@ -35,6 +35,9 @@ class MockTalvan:
         # wake-arrives-while-stopping race): set `work_gate`; `work_waiting` goes
         # up once the request is in and blocked on it.
         self.work_gate: Optional[threading.Event] = None
+        # Let this many /work requests through before the gate blocks later ones (a seat with
+        # two slots: one run claimed and working, the other sitting in an open long-poll).
+        self.work_gate_skip = 0
         self.work_waiting = threading.Event()
         self.started: list[dict] = []
         self.receipts: dict[str, dict] = {}
@@ -218,8 +221,14 @@ class MockTalvan:
                     return
                 body = self._body()
                 if self.path == "/v1/ai-agent-runtime/work" and mock.work_gate is not None:
-                    mock.work_waiting.set()
-                    mock.work_gate.wait(timeout=10)
+                    allowed = False
+                    with mock.lock:
+                        if mock.work_gate_skip > 0:
+                            mock.work_gate_skip -= 1
+                            allowed = True
+                    if not allowed:
+                        mock.work_waiting.set()
+                        mock.work_gate.wait(timeout=10)
                 with mock.lock:
                     mock.requests.append(("POST", self.path, body))
                     if self.path == "/v1/ai-agent-runtime/work":

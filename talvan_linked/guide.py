@@ -17,6 +17,27 @@ def _short(text: object, limit: int = 90) -> str:
     return value if len(value) <= limit else value[: limit - 1] + "…"
 
 
+def when(stamp: object) -> str:
+    """An ISO time from the status file as a person reads it, in their own timezone.
+
+    A stopped seat is only useful if the line says when, so this is the one place that turns
+    the file's UTC stamps into "at 21:22 on 11 Dec" (ENG-105).
+    """
+    from datetime import datetime, timezone
+
+    text = str(stamp or "").strip()
+    if not text:
+        return ""
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    local = moment.astimezone()
+    return local.strftime("at %H:%M on ") + local.strftime("%d %b").lstrip("0")
+
+
 def who_can_ask(settings: Settings) -> str:
     """One line a person understands; no 'gate', no 'personal_agent'."""
     if not settings.personal_agent:
@@ -75,7 +96,13 @@ def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
     pid = status.get("pid")
     if not alive:
         lines.append("Stopped — the seat is not running." if pid else "Stopped.")
-        if state and state != "unknown":
+        stopped = when(status.get("stopped_at"))
+        reason = _short(status.get("stop_reason"), 110)
+        if stopped and reason:
+            lines.append(f"  Stopped {stopped}: {reason}.")
+        elif stopped:
+            lines.append(f"  Stopped {stopped}.")
+        elif state and state != "unknown":
             lines.append(f"Last state: {state}")
         degraded = dead_thread_line(status)
         if degraded:
@@ -96,6 +123,9 @@ def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
             lines.append("Running — idle. You can message it in Talvan.")
         else:
             lines.append(f"Running — {state}.")
+        if status.get("update_pending"):
+            onto = (status.get("update_pending") or {}).get("to_version") or "the new code"
+            lines.append(f"  Update waiting  {onto} is applied when the run in flight ends")
         active = status.get("active") or []
         if len(active) > 1:
             lines.append(f"{len(active)} runs at once (up to {status.get('concurrency') or '?'}).")

@@ -85,7 +85,7 @@ def receipt_handler(args: Optional[dict] = None) -> str:
 
 
 def collect(deep: bool = False) -> dict[str, Any]:
-    status = supervisor.read_status()
+    status = supervisor.effective_status()
     settings = load_settings()
     out: dict[str, Any] = {
         "seat": status or {"state": "never started"},
