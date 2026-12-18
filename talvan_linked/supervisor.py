@@ -1971,8 +1971,25 @@ class Seat:
                               "agent starts it", exc)
                     self.status.stop("an update was applied and the seat could not restart "
                                      f"itself: {exc}")
+                    self._report_stopped()
                     os._exit(75)
+            else:
+                self._report_stopped()
         return 0
+
+    def _report_stopped(self) -> None:
+        """Tell Talvan this process is going away (ENG-130).
+
+        Sent after the last run has ended, so nothing else from this process clears the mark.
+        Never on an in-process update restart: the seat is not gone, and the next request would
+        clear the mark at once anyway. A failed report is logged and never blocks the exit.
+        """
+        if self.client is None or self._refusal:
+            return
+        try:
+            self.client.report_stopped()
+        except TalvanError as exc:
+            log.warning("could not tell Talvan the seat is stopping: %s", _error_line(exc))
 
     def _put_back(self, run: str) -> None:
         """End a run claimed by a supervisor that is stopping, with a plain reason.
@@ -2050,6 +2067,7 @@ class Seat:
                 self.status.set(state="refused", last_error=self._refusal, run=None)
             else:
                 self.status.mark_idle()
+            self._report_stopped()
             log.info("talvan seat stopped")
         return 0
 

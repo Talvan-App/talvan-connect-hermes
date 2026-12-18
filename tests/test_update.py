@@ -463,6 +463,8 @@ class ComesBackFromTheLoop(SeatCase):
         self.assertEqual(row["state"], "stopped")
         self.assertIn("restarting onto 0.7.4", row["stop_reason"])
         self.assertTrue(row["stopped_at"])
+        self.assertEqual(self.mock.stopped_reports, [],
+                         "an in-process update restart is not the seat going away")
 
     def test_a_wake_spawned_after_the_stop_is_put_back(self):
         # The poll loop looked, saw no stop, and the long-poll answered with a wake after the
@@ -533,6 +535,7 @@ class StoppedMidRun(SeatCase):
         self.seat().run_forever(once=True)
         self.assertTrue(self.mock.ended_bodies)
         self.assertNotIn("error", self.mock.ended_bodies[-1])
+        self.assertEqual(len(self.mock.stopped_reports), 1)
 
     def test_a_step_that_lands_inside_the_grace_is_not_called_nothing(self):
         # The stop drains the turn in flight; that turn posts its step and the run then gives
@@ -602,6 +605,31 @@ class StopWithPollOpen(SeatCase):
         error = self.mock.ended_bodies[-1].get("error") or ""
         self.assertIn("signal 15", error)
         self.assertIn("nothing was written", error)
+
+
+class TellsTalvanItStopped(SeatCase):
+    """A stopped seat reports it on the way out, so Talvan marks the machine disconnected at once."""
+
+    def test_a_plain_stop_says_so_after_the_last_run_has_ended(self):
+        seat = self.seat()
+        seat._on_signal(15)
+        self.assertEqual(seat.run_forever(), 0)
+        self.assertEqual(len(self.mock.stopped_reports), 1)
+        self.assertEqual(self.mock.requests[-1][1], "/v1/ai-agent-runtime/stopped")
+        self.assertEqual(supervisor.read_status()["stop_reason"], "signal 15")
+
+    def test_a_failed_report_does_not_keep_the_seat_from_stopping(self):
+        self.mock.stopped_failures = [(503, '{"error": "temporarily unavailable"}')]
+        seat = self.seat()
+        seat._on_signal(15)
+        self.assertEqual(seat.run_forever(), 0)
+        self.assertEqual(supervisor.read_status()["state"], "stopped")
+        self.assertEqual(supervisor.read_status()["stop_reason"], "signal 15")
+        self.assertEqual(self.mock.stopped_reports, [])
+
+    def test_once_also_reports_the_seat_gone(self):
+        self.seat().run_forever(once=True)
+        self.assertEqual(len(self.mock.stopped_reports), 1)
 
 
 class GraceFitsTheBootAgent(unittest.TestCase):

@@ -179,6 +179,16 @@ class Client:
         _, data = self._get("/v1/ai-agent-runtime", timeout=15)
         return data or {}
 
+    def report_stopped(self) -> dict:
+        """Tell Talvan this process is stopping (ENG-130).
+
+        Talvan marks the machine disconnected at once, so an ask is refused in plain words
+        instead of waiting on a seat that will never answer. No body is needed. An older server
+        answers 404; the caller logs it and still exits.
+        """
+        _, data = self._post("/v1/ai-agent-runtime/stopped", {}, timeout=3)
+        return data or {}
+
     def receipt(self, run: str) -> dict:
         """What a run did, read from the stored rows rather than its lease, so a run that ended and
         gave its lease back is still readable (ENG-45). Takes a run (`agr_…`) or the session
