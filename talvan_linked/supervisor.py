@@ -52,6 +52,7 @@ from . import thinking
 from . import update as update_mod
 from .config import PLUGIN_ID, Settings, load_settings
 from .hermes_turn import DEFAULT_TIMEOUT, TurnError, rename_session, run_turn
+from . import notes
 from .protocol import Client, Paused, Refused, RunClosed, TalvanError, Transient
 from . import secrets
 from . import __version__
@@ -920,6 +921,7 @@ class Seat:
         # Re-entrant: a signal handler runs in the main thread and arms the stop under this
         # same lock, and the main thread may already hold it when the signal lands (ENG-105).
         self._threads_lock = threading.RLock()
+        self._wake_tasks: dict[str, str] = {}
         self._heartbeats: set[Heartbeat] = set()
         self._heartbeats_lock = threading.Lock()
         self._lock_file = None
@@ -1021,7 +1023,22 @@ class Seat:
             pass
 
     # -- context -----------------------------------------------------------
+    def remember_task(self, run: str, task: str) -> None:
+        """The wake's whole ask. The run's context only names the session's title, which is the
+        first line cut to 80 characters (ENG-171); the brief is built from this instead."""
+        if run and task:
+            with self._threads_lock:
+                self._wake_tasks[run] = task
+
     def context(self, run: str) -> dict:
+        ctx = self._context(run)
+        with self._threads_lock:
+            task = self._wake_tasks.get(run, "")
+        if task and not ctx.get("task"):
+            ctx["task"] = task
+        return ctx
+
+    def _context(self, run: str) -> dict:
         ctx = self.client.context(run)  # type: ignore[union-attr]
         pending = ctx.get("pending_calls") or []
         if pending:
@@ -1090,7 +1107,7 @@ class Seat:
             has_next = idx + 1 < len(candidates)
             nudge = ""
             last_error = None
-            for _ in range(3):
+            for attempt in range(3):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     exc = TurnError(
@@ -1169,6 +1186,21 @@ class Seat:
                              "act, end with exactly one ```talvan fenced block holding "
                              '{"calls": [...]} and nothing after it. If you do not, answer normally '
                              "with no block.")
+                    continue
+                # Check the calls the way Talvan will (ENG-77's note shape, the one-line why), and
+                # ask once more before posting rather than spend a step on a refusal. The last
+                # attempt posts whatever it has: Talvan is the authority, not this check.
+                problems = notes.preflight(answer.calls, ctx.get("tools") or [])
+                if problems and attempt < 2:
+                    attempt_usage = (thinking.usage_report(turn.usage, models, asked, turn.duration_ms)
+                                     if turn.usage else {})
+                    attempts.append(attempt_usage or thinking.unknown_usage(turn.duration_ms))
+                    problem = "preflight"
+                    log.info("run %s: %d call problem(s) Talvan would refuse; asking again before "
+                             "posting", run, len(problems))
+                    record("turn.preflight", run=run, step=step_no, problems=len(problems),
+                           first=problems[0][:300])
+                    nudge = prompt_mod.preflight_nudge(turn.text, problems)
                     continue
                 if answer.text.strip() or answer.calls:
                     # A turn with no Talvan block while the brief (review job or brief file) still
@@ -1655,6 +1687,7 @@ class Seat:
         finally:
             with self._threads_lock:
                 self._threads.pop(run, None)
+                self._wake_tasks.pop(run, None)
             self._slots.release()
 
     def _end_with_error(self, run: str, exc: Optional[BaseException]) -> None:
@@ -1915,6 +1948,7 @@ class Seat:
                     continue
                 run = str((wake.get("run") or {}).get("id") or "")
                 task = str((wake.get("wake") or {}).get("task") or "")
+                self.remember_task(run, task)
                 if not run:
                     self._slots.release()
                     log.warning("a wake without a run; ignoring")
@@ -2055,6 +2089,7 @@ class Seat:
                 self._put_back(run)
                 return 0
             task = str((wake.get("wake") or {}).get("task") or "")
+            self.remember_task(run, task)
             log.info("claimed %s: %s", run, task[:200])
             self._spawn(run)
             self._join_all()

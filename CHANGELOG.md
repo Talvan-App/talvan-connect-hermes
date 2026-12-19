@@ -1,18 +1,39 @@
 # Changelog
 
-## 0.7.8 — 2026-12-19
+## 0.8.1 — 2026-12-20
 
 A stopped seat tells Talvan it is stopping, so Talvan marks the machine disconnected at once (ENG-105, ENG-130).
 
-- On a clean stop, after the last run has ended, the seat calls `POST /v1/ai-agent-runtime/stopped`.
-  Talvan then shows the machine disconnected immediately and refuses a new ask with the plain
-  `seat_stopped` reason instead of queuing it behind a process that is gone. A restarted seat
-  clears the mark with its next request.
+- On a clean stop, after the last run has ended and before the seat releases its lock, the seat
+  calls `POST /v1/ai-agent-runtime/stopped`. Talvan then shows the machine disconnected immediately
+  and refuses a new ask with the plain `seat_stopped` reason instead of queuing it behind a process
+  that is gone. A restarted seat clears the mark with its next request.
 - An in-process update restart does not report a stop: the seat never leaves, it re-execs on the
-  new code. A failed report is logged and never holds up the exit.
+  new code. A failed, cut-off or garbled reply to the stop report is logged and never holds up
+  the exit.
 - `--once` reports the stop when its one wake is done.
 
 What to do: update, then restart the seat when it is idle.
+
+## 0.8.0 — 2026-12-19
+
+The seat knows Talvan's rules before it writes, and reads the whole ask.
+
+- From 6 to 19 December, 106 of this seat's 887 calls were refused, and 59 of those
+  were refused for their form: a note that read as a wall (32), no one-line `why`
+  (21), a summary over 2,000 characters (2), bad arguments (4). Each one cost a
+  posted step, a refused call on the record and a second model turn.
+- The brief now states the numbers up front: 25 words a sentence, 60 a paragraph,
+  2,000 characters, no identifiers in the prose, a `why` on every write.
+- `notes.py` checks every call the way Talvan will, before posting. It is a port of
+  Talvan's `tracker/words.rs`, checked equal to the compiled Rust on the 14 captured
+  reports and 4,000 generated strings. A call that would be refused is sent back to
+  the model with the counts and its own last answer ("do not redo the work"); the
+  step is posted only when it passes. A key in the wrong case (`Why`) is named too. The
+  third try posts whatever it has, because
+  Talvan decides, not the seat. The events log says `turn.preflight`.
+- The task in the brief is the wake's whole ask (ENG-171). It used to be the session
+  title: the first line cut to 80 characters.
 
 ## 0.7.7 — 2026-12-18
 
