@@ -63,7 +63,7 @@ class MockTalvan:
                       ask_held: bool = False, asker_id: str = "usr_1",
                       asker_name: str = "Priya", models: Optional[list] = None,
                       routes: Optional[dict] = None,
-                      origin: Optional[dict] = None) -> dict:
+                      origin: Optional[dict] = None, task: str = "") -> dict:
         self._queued_seq += 1
         n = self._queued_seq
         session_id = session_id or ("ags_test" if n == 1 else f"ags_test_{n}")
@@ -82,6 +82,9 @@ class MockTalvan:
             "asker_relation": "owner" if asker_id == "usr_owner" else "member",
         }
         self.sessions[session_id] = session
+        # The wake's whole ask; Talvan's real session title is its first line cut to 80.
+        self.wake_tasks = getattr(self, "wake_tasks", {})
+        self.wake_tasks[session_id] = task or title
         self.contexts[session_id] = {"context": context, "transcript": transcript,
                                      "tools": tools or [], "models": models,
                                      "routes": routes}
@@ -242,7 +245,7 @@ class MockTalvan:
                         mock.runs[run["id"]] = run
                         session = mock._session(run["id"])
                         wake = {"run": run, "seq": run["seq"], "session": session["id"],
-                                "agent": "agt_1", "task": session["title"],
+                                "agent": "agt_1", "task": getattr(mock, "wake_tasks", {}).get(session["id"], session["title"]),
                                 "asker": {"id": session.get("asked_by") or "usr_1",
                                           "name": session.get("asker_name") or "Priya"},
                                 "owner": {"id": "usr_owner", "name": "Alex Maxwell"},

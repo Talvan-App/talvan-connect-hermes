@@ -19,6 +19,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from . import notes
+
 MAX_CALLS = 12
 WHY_MAX = 200
 TEXT_MAX = 4000
@@ -150,7 +152,10 @@ def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
         "memory — and answer as yourself. Your final message is posted to the session as your "
         "turn; nothing else you write is sent."
     )
-    parts.append(f"## The task\n{title}")
+    # The wake's whole ask when the seat has it (ENG-171): the title is a list label, the first
+    # line cut to 80 characters, and a long ask lost everything after it.
+    task = str(ctx.get("task") or "").strip() or title
+    parts.append(f"## The task\n{task}")
     if pending:
         asked = "\n".join(
             f"- {row.get('asker_name') or 'someone'} ({row.get('at') or 'earlier'}): "
@@ -199,8 +204,8 @@ def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
         "you only proposed. When a call puts words on an issue, the note is three parts: "
         "one line on what changed or where it stopped, a short body on what it means and "
         "what the person must do, and the branch names, commits, check names and paths in "
-        "`details`. If Talvan refuses it, the refusal names the counts: move the rest into "
-        "`details` and ask once more.\n"
+        "`details`. " + notes.RULE + " If Talvan refuses it, the refusal names the counts: move "
+        "the rest into `details` and ask once more.\n"
         "3. If — and only if — the work needs Talvan to do something (write a record, comment on "
         "an issue, send a reply, read a record you cannot reach), end your message with exactly "
         "one fenced block:\n\n"
@@ -438,3 +443,17 @@ def expected_calls(ctx: dict, called: Optional[set[str]] = None) -> list[str]:
             expect(name)
 
     return [name for name in wanted if name not in already]
+
+
+def preflight_nudge(previous: str, problems: list[str]) -> str:
+    """Ask again before posting: the last answer, and exactly what Talvan would refuse in it.
+
+    The answer goes back word for word so the next turn rewrites it instead of redoing the work.
+    """
+    listed = "\n".join(f"- {p}" for p in problems[:12])
+    return ("Nothing was posted yet. Your last answer would be refused by Talvan for its form:\n"
+            f"{listed}\n\n"
+            "Do not redo the work. Rewrite the same answer and the same calls so they pass: short "
+            "sentences, short paragraphs, every identifier moved into `details`, and a one-line "
+            "`why` on each write. Your last answer, word for word:\n\n<<<LAST\n"
+            f"{previous.strip()[:12000]}\nLAST>>>")

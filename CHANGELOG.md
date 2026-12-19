@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.8.0 — 2026-12-19
+
+The seat knows Talvan's rules before it writes, and reads the whole ask.
+
+- From 6 to 19 December, 106 of this seat's 887 calls were refused, and 59 of those
+  were refused for their form: a note that read as a wall (32), no one-line `why`
+  (21), a summary over 2,000 characters (2), bad arguments (4). Each one cost a
+  posted step, a refused call on the record and a second model turn.
+- The brief now states the numbers up front: 25 words a sentence, 60 a paragraph,
+  2,000 characters, no identifiers in the prose, a `why` on every write.
+- `notes.py` checks every call the way Talvan will, before posting. It is a port of
+  Talvan's `tracker/words.rs`, checked equal to the compiled Rust on the 14 captured
+  reports and 4,000 generated strings. A call that would be refused is sent back to
+  the model with the counts and its own last answer ("do not redo the work"); the
+  step is posted only when it passes. A key in the wrong case (`Why`) is named too. The
+  third try posts whatever it has, because
+  Talvan decides, not the seat. The events log says `turn.preflight`.
+- The task in the brief is the wake's whole ask (ENG-171). It used to be the session
+  title: the first line cut to 80 characters.
+
 ## 0.7.7 — 2026-12-18
 
 A plugin update waits for the ask in flight, the seat comes back by itself, and a
