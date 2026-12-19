@@ -1,0 +1,133 @@
+The change ENG-48 asks for is on origin/main. PR #2687 was merged as 943a2f27f on 7 Dec, and it contains both commits (c20cbd872 and d05efb104). The holds rule in crates/talvan-api-glue/src/mcp_tools/tracker.rs adds the new case: a run started by the agent for its owner (agent_initiated, asker is the owner) that has read no untrusted text may hand on any Tracker issue. TARS's review also asked that a non-empty targets list count as a standing grant, and that is in too. When a run doesn't hold the issue or has read untrusted text, propose_delegation writes one approvals row and answers {proposed: true, approval_id, issue, agent, why}. The switch, root, depth, targets and hourly-cap checks still come first and still refuse outright. I changed no code and opened no pull request.
+---
+ENG-70 is built but not pushed yet. The Mac Studio's disk filled up during the last test run, and now no command can start, so I can't commit, push or open the PR. Everything is saved, uncommitted, in the worktree on the branch above.
+
+What's built:
+- tracker_link_work {issue, branch?, pr_url?, commit?}: one call. From a run on the issue, it fills that run's Work card. The PR and commit also go on the issue's Links, as the same records the GitHub webhook writes, so a delivery later updates their state. It never overwrites a webhook's state and never re-adds a link someone removed.
+- PR detection: when a run comments on its own issue with a GitHub or GitLab PR link, the link is attached automatically.
+- Stalled: a working session whose heartbeat calls and files haven't moved for 15 minutes reads Stalled. The clock moving doesn't count as progress. The asker gets one Chat message per stall, and the session keeps running.
+- Work card on the issue: agent, model, state, branch, files changed, PR and last activity, with Resume, Hand back and Stop when it's stalled. Resume asks the run to carry on, Hand back stops it and clears the delegate, and Stop stops it.
+- tracker_get_issue now returns `work` for each session.
+- Migration 0776 adds the session's work and stall_told_at columns and an index on sessions by issue.
+
+Checks that passed: Tracker typecheck, Tracker web tests (465), unit tests for talvan-db, talvan-api-glue (with the MCP catalogue snapshot regenerated), talvan-api-ai-agents and talvan-db-tracker, and the database tests for the stall timer and session work.
+
+Left to do:
+- Re-run the database test for the issue links. It failed on a missing membership, which I've fixed but couldn't re-run.
+- Clippy.
+- Screenshots of the card.
+- Commit, push and open the PR.
+- PR checks status isn't shown yet: it needs the GitHub app to read check runs.
+
+To unblock: free up disk space on the Mac Studio. The cargo target folders in the worktrees are the likely cause.
+---
+ENG-70 is built but not pushed yet. The Mac Studio's disk filled up during the last test run, and now no command can start, so I can't commit, push or open the PR. Everything is saved, uncommitted, in the worktree on the branch above.
+
+What's built:
+- tracker_link_work {issue, branch?, pr_url?, commit?}: one call that fills the run's Work card. The PR and commit also go on the issue's Links, as the same records the webhook writes. It never overwrites a webhook's state and never re-adds a link someone removed.
+- PR detection: a run's own comment on its issue that contains a GitHub or GitLab PR link attaches it automatically.
+- Stalled: a working session whose heartbeat calls and files haven't moved for 15 minutes reads Stalled. The asker gets one Chat message per stall.
+- Work card on the issue: agent, model, state, branch, files, PR and last activity, plus Resume, Hand back and Stop when it's stalled.
+- tracker_get_issue now returns `work`.
+- Migration 0776.
+
+Checks that passed: Tracker typecheck and web tests (465), unit tests for the touched crates (with the MCP catalogue snapshot regenerated), and the database tests for the stall timer and session work.
+
+Left to do:
+- Re-run the database test for the issue links. I fixed a missing membership in it but couldn't re-run it.
+- Clippy, screenshots, commit, push and the PR.
+- PR checks status isn't shown yet.
+
+To unblock: free up disk space on the Mac Studio. The cargo target folders are the likely cause.
+---
+PR #2726 is open for ENG-69.
+
+What it does:
+- Every seat request now names its machine in one header: `Talvan-Instance: host=…; version=…; pid=…`. Talvan keeps a row per process. An older seat that sends no header counts as one unnamed machine.
+- The machine seen first keeps the seat while it is live (heard from within 90 s). A second machine gets a 409 `another_machine` on its claims, with a sentence naming both machines. The owner gets one DM from the agent ("I'm running on two machines: Studio and Mini…"), at most once a day per machine. A restart on the same machine keeps that machine's place. A new "Allow several machines" switch turns the refusal off.
+- The agent page, under "Where it runs", lists each machine with its version, last seen, Connected / Refused / Disconnected, Out of date, and what it is working on. When two machines are live it shows the warning. The list reloads every 30 s.
+- Disconnect on one machine cuts that machine off, even after a restart, until a new token is made. Its runs are released to the other machine.
+- talvan-agent and the Hermes plugin now send the header and wait out a refusal.
+
+Tests: new DB test and new route test for the duplicate case, the existing linked-seat tests, unit tests, plugin tests and clippy all pass; the web typecheck is clean.
+
+Left to do:
+1. The NT3 seat lives outside this repo. It should send the header too. Until it does, an old and a new NT3 are both unnamed and look like one machine.
+2. No screenshots yet. The Mac's disk filled up (127 MB free) while the API was building, so the local app couldn't start.
+---
+PR up, stacked on #2724 (ENG-63), which adds the panel; merge that one first.
+
+What a person sees: a linked agent's "What it can do" panel now has "Work up to [30 min / 1 hour / 2 hours / No limit]" (default 1 hour). A job that reaches its limit reads "Stopped at its time limit (1 hour)." with what it did, and offers "Continue for another 1 hour". At 80%, the seat is told in its heartbeat to save and report, and a note shows the same warning on the session.
+
+How: each job copies the agent's limit when it is picked up, so a change on the page applies to the next job, not one already running. The wake carries it as time_limit_seconds. Talvan stops the job from the heartbeat, whatever the seat's own config says. Continue is the existing retry, with a fresh clock. The seat plugin and talvan-agent in this repo now use Talvan's limit instead of their config.
+
+Checked: the new unit tests for the limit, the 80% notice and the Continue label; the seat plugin's 39 tests; the web tests. Not checked here: the full API test suite and the typecheck, because the Mac's disk filled up, and screenshots, because web dependencies aren't installed. CI covers the first two.
+
+You should know: the NT3 seat that runs in T3 Code isn't in this repo. Until it reads time_limit_seconds from the wake, a shorter limit in its own config can still stop it first, and that shows as a failure.
+---
+PR 2728 is open. An agent can attach its branch, PR and commit with tracker_link_work; a PR link in the agent's own comment is attached automatically. Each agent session on the issue gets a Work card. A working session whose progress hasn't moved for 15 minutes shows Stalled with Resume, Hand back and Stop, and the asker is told once. tracker_get_issue returns the same as `work`. Clippy, unit tests, the DB tests and Tracker's typecheck and tests pass. Not done yet: screenshots of the card, PR checks on the card, and a full workspace cargo test.
+---
+PR open: a run now says what really happened. Cause: when a T3 seat turn timed out or failed, the seat posted a last step with no calls and a fallback line ("I did not finish in time…", "I could not start work."), and Talvan ended every no-call step with text as done, "Answered.".
+
+Changes:
+- A step can say how its turn went (outcome: ok / time_limit / failed). Older seats are read correctly from those fallback lines. A timed-out turn now ends "Stopped at its time limit" and a failed one ends "Failed: <reason>". Only a good answer is Done.
+- Each run stores one word: Done, Stopped at its time limit, Failed: …, or Waiting for you: <question>. Run history, the agent page and the receipt (new `ending` field) all read it, so they agree, including the ENG-63 case where an earlier run waited and a later one finished.
+- files_changed now includes the paths the seat reports in heartbeat progress.files (as a list) and on its last step (`files`).
+
+Tests: a route test replays the 2026-12-09 ENG-64 run and gets "Stopped at its time limit" everywhere, with its files. Done, Failed and Waiting are covered too. The agent route tests, the DB tests and 1,152 unit tests pass, and clippy is clean.
+
+Not done here: telling the asker and the delegating agent when a delegated run ends other than Done. That belongs to ENG-65, which hasn't landed yet.
+
+Seat follow-up: the T3 seat should send outcome and files on its last step (t3-seat supervisor._answer_for). Until it does, the fallback lines are recognised, but file paths only arrive once the seat sends them.
+---
+Opened PR #2731. talvan-dev now keeps built talvan-api binaries in ~/Library/Caches/talvan/api-bins, or wherever TALVAN_API_BINS points, instead of next to CARGO_TARGET_DIR. /api-bins/ is now in .gitignore. A new test (scripts/local/gitignore.test.mjs, which CI runs) checks that api-bins/ is ignored and that the cache location no longer comes from CARGO_TARGET_DIR. If you use the default target folder, the cache is in the same place as before. The local script tests pass. A fake api-bins binary in the worktree leaves git status clean. I haven't run a full `talvan-dev up` in a fresh worktree.
+---
+Paused: the Mac's disk is full, so no command can run. Nothing is pushed yet and there is no PR.
+
+Done and compiling (cargo check -p talvan-api --tests passes), in one local commit (246994005):
+- A linked seat reads Tracker with its own key and no job: GET /v1/ai-agent-runtime/tracker/issues/{issue} returns one issue with its comments. GET /v1/ai-agent-runtime/tracker/issues searches by words with team, status, assignee, delegate, updated_since, label and priority filters, and mine=1 lists what it filed or was handed.
+- Every read is saved and appears on the agent page under "What it looked at". Reading a run's receipt is saved there too.
+- A new "Look things up between jobs" switch on the agent page, on by default. Turning it off refuses the next read with one sentence (code lookups_off).
+- tracker_search_issues gains the delegate, agent and updated_since filters.
+- The seat's Python client gains get_issue, search_issues and receipt.
+- The migration is now 0778, because main took 0776 and 0777.
+
+Not yet done: rebase onto current main (conflicts in linked.rs, route_tests.rs, the linked-runtime doc and admin-editor.tsx, all next to ENG-69's work), two small doc fixes, clippy, the DB route test (ai_agent_lookups, which checks the under-half-second read, the three-word search and the switch), the web typecheck and screenshots, then the PR.
+
+To continue, about 20 GB needs to be free. This branch's own build folder (target/ in the worktree) can be deleted safely.
+---
+Found why PR 2718 fails: our new migration was numbered 0772. Main now also has a 0772 migration, so the database refused to migrate. That one clash is what broke both rust-test and mail-e2e. In the worktree I merged origin/main, renamed our migration to 0777_ai_agent_grants.sql and resolved the two import conflicts (agents.rs, approvals.tsx). Main's new declared-call path runs through the same code that checks grants, so pre-approved classes apply there too. This is not committed or pushed yet: the Mac's disk filled up during a cold cargo build and no command can run. Once space is freed, the next run will finish the build check, commit the merge and push the same branch.
+---
+The latest main is merged into the branch locally. Nothing is pushed yet because this Mac's disk filled up partway through checking it, and no command can run until there is free space.
+
+Done locally:
+- Conflicts resolved. Main's run list (ENG-37) keeps `runs` on the agent page. This branch's cost-per-run list moves to a new `usage_runs` field, so the model and cost fields ENG-74 needs are kept.
+- The usage migration moves from 0773, which clashed with main and broke mail-e2e, to 0777.
+- The collapsible-`if` lint error in talvan-db sessions.rs is fixed. That fix is not committed yet.
+
+Left to do once there is disk space: run clippy and the route tests, typecheck the console, commit, and push to PR 2715.
+---
+ENG-74 is built and committed on the branch (commit cb2e6319b), but it is not pushed yet. The Mac's disk filled up while the server compiled, and no command can run until there is free space.
+
+What is in the commit:
+- A section on a linked seat's page, "How NT3 thinks", inside the "What NT3 can do" panel. It has the three plans with their one-line meanings (Balanced is the default) and the switch "Use the strongest model to plan and brainstorm" (on by default). It has "Stop strong models after $__ this month. Then use low-cost ones.", with this month's spend shown next to it. "Fine-tune: models" is closed by default. It lists the models with drag or arrows to reorder, a switch for each, the cost band and when each was last used. Each change saves at once.
+- One rule decides the order in which a job tries models. Save money uses low-cost models only. Balanced uses low-cost models, then strong ones. Best quality uses strong models, then low-cost ones. A planning job starts on a strong model while the switch is on. A job counts as planning when its title, its issue's title or a label says plan, brainstorm, spec, design or architecture. Past the monthly limit, jobs move to low-cost models.
+- Every wake now carries `models`, `routes` and the money in `budget`. A change on the page reaches the next job with no edit on the Mac.
+- A seat can report a change of model on a step (`route`: from, to, reason, why). The job page then shows "Done by X. Cost 4c. 12 min." and one line for every fallback with its reason in plain words, for example "MiniMax M4 stopped (out of credits). Moved to GLM 5.4." and "Used Opus because three low-cost models failed."
+
+Checks so far:
+- The ordering rules pass 9 Rust tests and 9 web tests.
+- The agents API crate compiles.
+- The web typecheck passes.
+- An end-to-end test is written: the plan reaches the wake, a label makes a planning job, the limit moves jobs to low-cost models, and a fallback is stored. It has not run yet, because the full compile ran out of disk.
+
+Open:
+- Free some disk space. Then I push, open the PR and run clippy and the end-to-end test.
+- The branch includes ENG-63 (#2724) because the panel lives there. Merge it after #2724.
+- Cost and model per step come from ENG-40's usage report (#2715), which now conflicts with main. When it is rebased, its event-kind migration needs a new number, and it must keep the `route` kind this branch adds in 0777.
+- The line on the issue's Work card waits for ENG-70 (#2728). It reuses the same `jobLine`.
+- No screenshots yet: there is no disk space to run the app.
+---
+I merged origin/main into the branch and fixed the two conflicts (the route_tests.rs module list and docs/ai-agents.md, where I kept main's text). The merge is committed on this machine (735fe3e1d) but not pushed. The rust-test failure on PR 2716 was not caused by this change: every database test failed with "duplicate key ... _sqlx_migrations_pkey" because two migrations shared a version number. Main has since renumbered them (0772 put back, focus moved to 0776), and the merge brings that in. My local clippy and route-test run did not finish because the disk filled up. The build folder I made at <worktree>/target is what filled it, and I can't run commands to delete it until some space is freed. Once there is room: delete that target folder, then push the branch so CI runs again.
+---
+Fixed the one open review finding on PR 2725 (Graphify P2: concurrent asks could put a fourth self-started job in line). The three-in-line count was read before the session's write, so asks arriving together all saw the same count. It is now read inside the session start, after the agent row is locked; the refusal is still 409 `queue_full` / `too_many` with the same words. The route test now sends three asks at once behind one live job and expects exactly one refused. I ran it locally: it passes with the fix, and with the old check it fails with four jobs in line, (4, 0) instead of (3, 1). New commit 2883bd285 on top of 33ef9f2ba; no force-push. Clippy didn't finish locally because this Mac's disk is full (under 1 GB free, other worktrees' build folders total about 50 GB), so CI's rust-lint and route-test jobs are the check for the final version. The `pullfrog` check fails for a reason unrelated to this PR: its Anthropic API key was rejected (401) and OAuth isn't allowed for the org. That needs a new key in the Pullfrog console.
