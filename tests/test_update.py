@@ -490,6 +490,30 @@ class ComesBackFromTheLoop(SeatCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(supervisor.read_status()["stop_reason"], "signal 15")
 
+    def test_a_failed_reexec_reports_the_stop_and_exits_75(self):
+        def fail():
+            raise OSError("exec failed")
+
+        supervisor.reexec = fail
+        exited: list[int] = []
+        original_exit = supervisor.os._exit
+        supervisor.os._exit = lambda code: exited.append(code)  # type: ignore[assignment]
+        try:
+            seat = self.seat()
+            seat._restart_onto = {"from_version": "0.7.3", "to_version": "0.7.4"}
+            seat._stopping = True
+            seat._stopping_reason = "restarting onto 0.7.4 after an update"
+            seat.stop_event.set()
+            self.assertEqual(seat.run_forever(), 0)
+        finally:
+            supervisor.os._exit = original_exit  # type: ignore[assignment]
+        self.assertEqual(exited, [75])
+        self.assertEqual(len(self.mock.stopped_reports), 1,
+                         "the failed restart must tell Talvan the seat is gone")
+        row = supervisor.read_status()
+        self.assertEqual(row["state"], "stopped")
+        self.assertIn("could not restart itself", row["stop_reason"])
+
     def test_the_restart_is_recorded_before_the_exec(self):
         seat = self.seat()
         seat.status.set(update_pending={"to_version": "0.7.4"})
@@ -626,6 +650,40 @@ class TellsTalvanItStopped(SeatCase):
         self.assertEqual(supervisor.read_status()["state"], "stopped")
         self.assertEqual(supervisor.read_status()["stop_reason"], "signal 15")
         self.assertEqual(self.mock.stopped_reports, [])
+
+    def test_a_truncated_report_reply_does_not_crash_the_exit(self):
+        self.mock.stopped_raw = [(200, b'{"stopped":', 100)]
+        seat = self.seat()
+        seat._on_signal(15)
+        self.assertEqual(seat.run_forever(), 0)
+        self.assertEqual(supervisor.read_status()["state"], "stopped")
+        self.assertEqual(supervisor.read_status()["stop_reason"], "signal 15")
+
+    def test_a_garbled_report_reply_does_not_crash_the_exit(self):
+        self.mock.stopped_raw = [(200, b"\xff\xfe\x00", None)]
+        seat = self.seat()
+        seat._on_signal(15)
+        self.assertEqual(seat.run_forever(), 0)
+        self.assertEqual(supervisor.read_status()["state"], "stopped")
+        self.assertEqual(supervisor.read_status()["stop_reason"], "signal 15")
+
+    def test_the_report_goes_out_before_the_single_instance_lock_is_released(self):
+        seat = self.seat()
+        client = seat.ensure_client()
+        original = client.report_stopped
+        lock_free: list[bool] = []
+
+        def report_stopped():
+            other = self.seat()
+            lock_free.append(other.acquire_lock(quiet=True))
+            other.release_lock()
+            return original()
+
+        client.report_stopped = report_stopped  # type: ignore[method-assign]
+        seat._on_signal(15)
+        self.assertEqual(seat.run_forever(), 0)
+        self.assertEqual(lock_free, [False],
+                         "a second supervisor must not take the lock before the stop is reported")
 
     def test_once_also_reports_the_seat_gone(self):
         self.seat().run_forever(once=True)

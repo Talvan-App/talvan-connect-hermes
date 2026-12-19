@@ -162,11 +162,14 @@ class Client:
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", "replace")
             raise classify(exc.code, raw) from None
-        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as exc:
-            reason = getattr(exc, "reason", exc)
-            raise Transient(0, f"could not reach Talvan at {self.base}: {reason}") from None
         except json.JSONDecodeError as exc:
             raise Transient(0, f"Talvan did not answer with JSON: {exc}") from None
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError,
+                http.client.HTTPException) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise Transient(0, f"could not reach Talvan at {self.base}: {reason}") from None
+        except ValueError as exc:
+            raise Transient(0, f"Talvan did not answer with readable JSON: {exc}") from None
 
     def _get(self, path: str, timeout: Optional[float] = None):
         return self._request("GET", path, None, timeout)

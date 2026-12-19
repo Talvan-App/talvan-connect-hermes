@@ -29,6 +29,9 @@ class MockTalvan:
         # The seat's word on the way out (ENG-130), and failures for it to survive.
         self.stopped_reports: list[dict] = []
         self.stopped_failures: list[tuple[int, str]] = []
+        # Raw replies for the stop route: (status, bytes, declared content-length or None).
+        # A declared length longer than the bytes sent cuts the connection off mid-body.
+        self.stopped_raw: list[tuple[int, bytes, Optional[int]]] = []
         # Make the next `end` attempts fail, so a test can prove a run is never closed as a plain
         # answer when its failed ending cannot be recorded (ENG-109).
         self.end_failures = 0
@@ -238,6 +241,18 @@ class MockTalvan:
                 with mock.lock:
                     mock.requests.append(("POST", self.path, body))
                     if self.path == "/v1/ai-agent-runtime/stopped":
+                        if mock.stopped_raw:
+                            code, raw, declared = mock.stopped_raw.pop(0)
+                            self.send_response(code)
+                            self.send_header("content-type", "application/json")
+                            self.send_header("content-length",
+                                             str(len(raw) if declared is None else declared))
+                            self.end_headers()
+                            if raw:
+                                self.wfile.write(raw)
+                            if declared is not None and declared > len(raw):
+                                self.close_connection = True
+                            return
                         if mock.stopped_failures:
                             code, text = mock.stopped_failures.pop(0)
                             return self._json(code, json.loads(text) if text.startswith("{")
