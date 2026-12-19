@@ -162,11 +162,14 @@ class Client:
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", "replace")
             raise classify(exc.code, raw) from None
-        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as exc:
-            reason = getattr(exc, "reason", exc)
-            raise Transient(0, f"could not reach Talvan at {self.base}: {reason}") from None
         except json.JSONDecodeError as exc:
             raise Transient(0, f"Talvan did not answer with JSON: {exc}") from None
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError,
+                http.client.HTTPException) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise Transient(0, f"could not reach Talvan at {self.base}: {reason}") from None
+        except ValueError as exc:
+            raise Transient(0, f"Talvan did not answer with readable JSON: {exc}") from None
 
     def _get(self, path: str, timeout: Optional[float] = None):
         return self._request("GET", path, None, timeout)
@@ -177,6 +180,16 @@ class Client:
     # -- routes -----------------------------------------------------------
     def me(self) -> dict:
         _, data = self._get("/v1/ai-agent-runtime", timeout=15)
+        return data or {}
+
+    def report_stopped(self) -> dict:
+        """Tell Talvan this process is stopping (ENG-130).
+
+        Talvan marks the machine disconnected at once, so an ask is refused in plain words
+        instead of waiting on a seat that will never answer. No body is needed. An older server
+        answers 404; the caller logs it and still exits.
+        """
+        _, data = self._post("/v1/ai-agent-runtime/stopped", {}, timeout=3)
         return data or {}
 
     def receipt(self, run: str) -> dict:

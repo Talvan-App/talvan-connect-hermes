@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.1 — 2026-12-20
+
+A stopped seat tells Talvan it is stopping, so Talvan marks the machine disconnected at once (ENG-105, ENG-130).
+
+- On a clean stop, after the last run has ended and before the seat releases its lock, the seat
+  calls `POST /v1/ai-agent-runtime/stopped`. Talvan then shows the machine disconnected immediately
+  and refuses a new ask with the plain `seat_stopped` reason instead of queuing it behind a process
+  that is gone. A restarted seat clears the mark with its next request.
+- An in-process update restart does not report a stop: the seat never leaves, it re-execs on the
+  new code. A failed, cut-off or garbled reply to the stop report is logged and never holds up
+  the exit.
+- `--once` reports the stop when its one wake is done.
+
+What to do: update, then restart the seat when it is idle.
+
 ## 0.8.0 — 2026-12-19
 
 The seat knows Talvan's rules before it writes, and reads the whole ask.

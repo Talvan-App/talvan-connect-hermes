@@ -1982,17 +1982,16 @@ class Seat:
             self._drain_workers(max(0.0, deadline - STOP_JOIN_SECONDS - time.monotonic()))
             self.cancel_workers()
             self._join_all(timeout=max(0.0, deadline - time.monotonic()))
-            self.release_lock()
             if self._refusal:
                 self.status.set(state="refused", last_error=self._refusal, run=None,
                                 stopped_at=now_iso(), stop_reason="Talvan refused the token")
             else:
                 self.status.stop(self._stopping_reason or "it was stopped")
-            log.info("talvan seat stopped")
             with self._threads_lock:
                 restart_onto = (None if self._stop_signal is not None
                                 else self._restart_onto)
             if restart_onto is not None and not self._refusal:
+                self.release_lock()
                 # An update was claimed and no run is left: come back on the new code, from the
                 # thread that owns the exit. A re-exec keeps the pid launchd knows and imports
                 # every module fresh; if the exec fails, 75 is not a clean exit, so KeepAlive
@@ -2005,8 +2004,29 @@ class Seat:
                               "agent starts it", exc)
                     self.status.stop("an update was applied and the seat could not restart "
                                      f"itself: {exc}")
+                    self._report_stopped()
                     os._exit(75)
+            else:
+                # Report while the single-instance lock is still held, so a second supervisor
+                # cannot start and clear the stop mark before this process reports it.
+                self._report_stopped()
+                self.release_lock()
+            log.info("talvan seat stopped")
         return 0
+
+    def _report_stopped(self) -> None:
+        """Tell Talvan this process is going away (ENG-130).
+
+        Sent after the last run has ended, so nothing else from this process clears the mark.
+        Never on an in-process update restart: the seat is not gone, and the next request would
+        clear the mark at once anyway. A failed report is logged and never blocks the exit.
+        """
+        if self.client is None or self._refusal:
+            return
+        try:
+            self.client.report_stopped()
+        except Exception as exc:  # noqa: BLE001 - a failed report must never crash the exit
+            log.warning("could not tell Talvan the seat is stopping: %s", _error_line(exc))
 
     def _put_back(self, run: str) -> None:
         """End a run claimed by a supervisor that is stopping, with a plain reason.
@@ -2080,11 +2100,12 @@ class Seat:
             self.stop_event.set()
             self.cancel_workers()
             self._join_all(timeout=5)
-            self.release_lock()
             if self._refusal:
                 self.status.set(state="refused", last_error=self._refusal, run=None)
             else:
                 self.status.mark_idle()
+            self._report_stopped()
+            self.release_lock()
             log.info("talvan seat stopped")
         return 0
 
