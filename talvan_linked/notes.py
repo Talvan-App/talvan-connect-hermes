@@ -198,10 +198,34 @@ def _wants_why(tools: Iterable[Any]) -> set[str]:
     return out
 
 
+def _schemas(tools: Iterable[Any]) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for t in tools or []:
+        if isinstance(t, dict) and isinstance(t.get("schema"), dict):
+            props = t["schema"].get("properties")
+            if isinstance(props, dict):
+                out[str(t.get("name"))] = props
+    return out
+
+
+def _case_slip(name: str, input_: Any, props: dict) -> list[str]:
+    """A key the tool does not take whose name is a known key in the wrong case (`Why`, `Title`).
+
+    Talvan refuses the whole call for it (`unknown field ...`, 4 in 887 calls). Only an exact
+    case-insensitive match is flagged, so an old alias the schema leaves out is never sent back.
+    """
+    if not isinstance(input_, dict):
+        return []
+    lower = {str(k).casefold(): k for k in props}
+    return [f"key `{k}` should be `{lower[str(k).casefold()]}`" for k in input_
+            if k not in props and str(k).casefold() in lower]
+
+
 def preflight(calls: list[dict], tools: Iterable[Any] = ()) -> list[str]:
     """Every problem Talvan would refuse these calls for, one sentence each, naming the call."""
     problems: list[str] = []
     wants_why = _wants_why(tools)
+    schemas = _schemas(tools)
     for call in calls or []:
         label = f"{call.get('id') or '?'} ({call.get('name')})"
         for field, text in notes_of(call):
@@ -210,6 +234,10 @@ def preflight(calls: list[dict], tools: Iterable[Any] = ()) -> list[str]:
                 problems.append(f"{label} `{field}`: {said}")
         raw = call.get("input")
         inner_why = raw.get("why") if isinstance(raw, dict) else None
+        props = schemas.get(str(call.get("name")))
+        if props:
+            for slip in _case_slip(str(call.get("name")), raw, props):
+                problems.append(f"{label}: {slip}. Talvan refuses a call with an unknown field.")
         if call.get("name") in wants_why and not str(call.get("why") or inner_why or "").strip():
             problems.append(f"{label}: no `why`. Give one line, at most 200 characters; a person "
                             "reads it on the card.")

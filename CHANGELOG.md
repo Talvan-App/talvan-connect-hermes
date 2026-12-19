@@ -14,7 +14,8 @@ The seat knows Talvan's rules before it writes, and reads the whole ask.
   Talvan's `tracker/words.rs`, checked equal to the compiled Rust on the 14 captured
   reports and 4,000 generated strings. A call that would be refused is sent back to
   the model with the counts and its own last answer ("do not redo the work"); the
-  step is posted only when it passes. The third try posts whatever it has, because
+  step is posted only when it passes. A key in the wrong case (`Why`) is named too. The
+  third try posts whatever it has, because
   Talvan decides, not the seat. The events log says `turn.preflight`.
 - The task in the brief is the wake's whole ask (ENG-171). It used to be the session
   title: the first line cut to 80 characters.

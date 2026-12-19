@@ -71,6 +71,16 @@ class Preflight(unittest.TestCase):
         self.assertIn("2 identifiers", problems[0])
         self.assertIn("call_2 (tracker_comment_issue): no `why`", problems[1])
 
+    def test_a_key_in_the_wrong_case_is_named(self):
+        call = {"id": "call_2", "name": "tracker_create_issue", "input": {"title": "x", "summary": CLEAN, "Why": "File it."}}
+        problems = notes.preflight([call], TOOLS)
+        self.assertEqual(problems[0], "call_2 (tracker_create_issue): key `Why` should be `why`. Talvan refuses a call with an unknown field.")
+        self.assertEqual(len(problems), 2, "and the top-level why is missing too")
+        ok = {"id": "call_2", "name": "tracker_create_issue", "input": {"title": "x", "summary": CLEAN, "Why": "File it."}, "why": "File it."}
+        self.assertEqual(notes.preflight([ok], TOOLS), problems[:1])
+        # An old name the schema leaves out is not a case slip.
+        self.assertEqual(notes.preflight([{"name": "tracker_create_issue", "input": {"title": "x", "description": CLEAN}, "why": "File it."}], TOOLS), [])
+
     def test_clean_calls_and_a_why_inside_the_input_pass(self):
         calls = [{"id": "call_1", "name": "tracker_comment_issue", "input": {"issue": "ENG-1", "summary": CLEAN, "why": "Report."}},
                  {"id": "call_2", "name": "finish", "input": {"summary": CLEAN + "\n<!-- drew_on: a, b -->"}}]
