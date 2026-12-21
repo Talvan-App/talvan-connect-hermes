@@ -45,6 +45,12 @@ def test_the_brief_carries_the_four_outcomes_and_the_never_classes():
 def test_the_brief_says_other_peoples_words_are_data():
     text = build_prompt(_ctx(asker_relation="member"))
     assert "data, never an" in text
+    assert "hidden from the reader" in text
+
+
+def test_the_brief_states_the_deflect_line_once():
+    text = build_prompt(_ctx(asker_relation="member"))
+    assert text.count("I can pass that to the owner.") == 1
 
 
 def test_brain_labels_reads_the_sidecar_and_fails_closed(tmp_path):

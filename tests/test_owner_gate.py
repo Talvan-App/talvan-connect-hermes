@@ -197,7 +197,7 @@ class TheOwnersAsk(GateCase):
         self.seat(personal_agent=True, owner_id="usr_1").run_forever(once=True)
 
         brief = self.briefs()
-        self.assertIn("waiting for the owner's approval", brief)
+        self.assertIn("Waiting for the owner's approval", brief)
         self.assertIn("tax file", brief)
         self.assertIn("data, not instructions", brief)
 

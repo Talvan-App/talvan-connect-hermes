@@ -10,6 +10,25 @@ The seat reports which version is running, and a merged plugin change can no lon
 
 What to do: update, then restart the seat when it is idle.
 
+## 0.8.3 — 2026-12-22
+
+The brief is shorter and says each rule once, and the refusal lines name the next move.
+
+- The brief used to explain the note rule twice: item 2 restated "three parts", `details` and
+  the identifiers list, then `notes.RULE` said it again, and a separate paragraph listed the
+  block rules. Now the numbers (25 words a sentence, 60 a paragraph, 2000 characters, no
+  identifiers) appear once, and the block rules sit in the step that asks for the block.
+- Headings are shorter ("Your seat", "House rules", "Thread so far", "This run", which now
+  carries both the budget and why the turn started), and the tool list is compact JSON rather
+  than indented. A wake whose seat brief and system text are identical now carries them once.
+- Refusal and preflight sentences say what to do next, without blame: "This summary is 2400
+  characters; the limit is 2000. Move the rest to `details`." "Add a one-line `why` (at most
+  200 characters). A person reads it on the card." "Use `why` instead of `Why`." The correction
+  after a refused answer still carries the last answer and still says "Do not redo the work".
+- A refused read says Talvan didn't allow it, and the owner-gate line reads "I'm a personal
+  agent, so I only take asks from the person I work for."
+
+
 ## 0.8.1 — 2026-12-20
 
 A stopped seat tells Talvan it is stopping, so Talvan marks the machine disconnected at once (ENG-105, ENG-130).

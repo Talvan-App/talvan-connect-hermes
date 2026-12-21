@@ -21,11 +21,11 @@ MAX_SUMMARY = 2_000
 MAX_DETAILS = 20_000
 
 # The one rule a brief states up front, in the words Talvan's refusal uses.
-RULE = (f"A note on an issue (an issue's summary, a comment, an edit, the finish summary) is three "
-        f"parts: one line, a short body, then the rest in `details`. Talvan counts it: at most "
+RULE = (f"A note on an issue (a summary, a comment, an edit, a finish summary) has three parts: "
+        f"one line, a short body, then the rest in `details`. Talvan counts it: at most "
         f"{MAX_SENTENCE} words a sentence, {MAX_PARAGRAPH} words a paragraph, {MAX_SUMMARY} "
         f"characters, and no identifiers in the prose (no backticks, commit hashes, branch names, "
-        f"paths, `#12`, or snake_case names). Issue keys such as ENG-12 and links are fine. Branch "
+        f"paths, `#12` or snake_case names). Issue keys like ENG-12 and links are fine. Branch "
         f"names, commits, checks and paths go in `details`.")
 
 
@@ -141,16 +141,16 @@ def count(text: str) -> dict:
 def refusal(text: str) -> Optional[str]:
     """Talvan's own sentence for a note it would refuse, or None when it passes."""
     if len(text) > MAX_SUMMARY:
-        return (f"A summary holds up to {MAX_SUMMARY} characters (this one is {len(text)}). "
-                "Move the rest to details.")
+        return (f"This summary is {len(text)} characters; the limit is {MAX_SUMMARY}. "
+                "Move the rest to `details`.")
     c = count(text)
     if c["sentence"] <= MAX_SENTENCE and c["paragraph"] <= MAX_PARAGRAPH and c["identifiers"] == 0:
         return None
     ids = {0: "no identifiers", 1: "1 identifier"}.get(c["identifiers"], f"{c['identifiers']} identifiers")
-    return ("A note is three parts: one line, a short body, then the rest in details. This one has "
-            f"a longest sentence of {c['sentence']} words ({MAX_SENTENCE} at most), a longest "
-            f"paragraph of {c['paragraph']} words ({MAX_PARAGRAPH} at most), and {ids} in the "
-            "prose (none allowed). Put branch names, commits, checks and paths in details.")
+    return ("A note is three parts: one line, a short body, then the rest in `details`. This one "
+            f"has a longest sentence of {c['sentence']} words ({MAX_SENTENCE} max), a longest "
+            f"paragraph of {c['paragraph']} words ({MAX_PARAGRAPH} max), and {ids} in the prose. "
+            "Move branch names, commits, checks and paths to `details`.")
 
 
 _DREW_ON = re.compile(r"<!--\s*drew_on:.*?-->", re.DOTALL)
@@ -217,7 +217,7 @@ def _case_slip(name: str, input_: Any, props: dict) -> list[str]:
     if not isinstance(input_, dict):
         return []
     lower = {str(k).casefold(): k for k in props}
-    return [f"key `{k}` should be `{lower[str(k).casefold()]}`" for k in input_
+    return [f"use `{lower[str(k).casefold()]}` instead of `{k}`" for k in input_
             if k not in props and str(k).casefold() in lower]
 
 
@@ -237,8 +237,8 @@ def preflight(calls: list[dict], tools: Iterable[Any] = ()) -> list[str]:
         props = schemas.get(str(call.get("name")))
         if props:
             for slip in _case_slip(str(call.get("name")), raw, props):
-                problems.append(f"{label}: {slip}. Talvan refuses a call with an unknown field.")
+                problems.append(f"{label}: {slip}. Talvan refuses fields it doesn't know.")
         if call.get("name") in wants_why and not str(call.get("why") or inner_why or "").strip():
-            problems.append(f"{label}: no `why`. Give one line, at most 200 characters; a person "
+            problems.append(f"{label}: add a one-line `why` (at most 200 characters). A person "
                             "reads it on the card.")
     return problems
