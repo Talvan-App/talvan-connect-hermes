@@ -29,7 +29,10 @@ CI run on that version, not a promise.
   creates the annotated tag `vX.Y.Z`, pushes it, and publishes the GitHub release
   titled `Talvan Connect X.Y.Z` with the matching `## X.Y.Z` section of
   `CHANGELOG.md` as its notes. If the version moved but there is no CHANGELOG
-  heading for it, the run fails non-zero before tagging.
+  heading for it, the run fails non-zero before tagging. If the version did not
+  move but runtime files changed since the newest tag (a direct push to `main`),
+  the run fails non-zero instead of reporting nothing to release, so an
+  unbumped change cannot sit unshipped behind a green check.
 
 ## Steps
 

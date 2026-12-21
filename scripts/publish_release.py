@@ -18,6 +18,22 @@ from pathlib import Path
 
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
+# What ships in the plugin and runs on a machine. scripts/version_gate.py imports
+# this same rule so a pull request and a push to main agree on what is runtime.
+RUNTIME_FILES = ("plugin.yaml", "__init__.py", "pyproject.toml")
+RUNTIME_PREFIXES = ("talvan_linked/", "scripts/")
+
+
+def is_runtime(path: str) -> bool:
+    return path in RUNTIME_FILES or path.startswith(RUNTIME_PREFIXES)
+
+
+def runtime_changes_since(root: Path, tag: str, head: str = "HEAD") -> list[str]:
+    changed = subprocess.check_output(
+        ["git", "diff", "--name-only", "--no-renames", tag, head],
+        cwd=root, text=True).splitlines()
+    return sorted(path for path in changed if path and is_runtime(path))
+
 
 def parse_version(text: str) -> tuple[int, int, int]:
     match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", text.strip())
@@ -81,7 +97,17 @@ def main() -> int:
     tags = subprocess.check_output(
         ["git", "tag", "--list", "v*"], cwd=root, text=True).splitlines()
     newest_tag, newest = highest_version_tag(tags)
-    if newest is not None and current <= newest:
+    if newest is not None and newest_tag is not None and current <= newest:
+        unshipped = runtime_changes_since(root, newest_tag)
+        if unshipped:
+            print(f"release: runtime files changed since {newest_tag}, but plugin.yaml "
+                  f"still says {version}; refusing to leave that change unshipped",
+                  file=sys.stderr)
+            for path in unshipped:
+                print(f"  changed: {path}", file=sys.stderr)
+            print("Bump plugin.yaml and talvan_linked/__init__.py and add a CHANGELOG.md "
+                  "heading for the new version (see RELEASING.md).", file=sys.stderr)
+            return 1
         print(f"release: {version} is not newer than {newest_tag}; nothing to release")
         return 0
     notes = changelog_section((root / "CHANGELOG.md").read_text(encoding="utf-8"), version)

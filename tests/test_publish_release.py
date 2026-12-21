@@ -142,6 +142,17 @@ class ReleaseWorkflowScript(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("nothing to release", result.stdout)
 
+    def test_runtime_change_since_the_tag_without_a_bump_fails(self):
+        self.commit_and_tag()
+        self.write("talvan_linked/mod.py", "VALUE = 2\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "unbumped runtime change on main")
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("runtime files changed since v0.8.1", result.stderr)
+        self.assertIn("talvan_linked/mod.py", result.stderr)
+        self.assertEqual(self.git("tag", "--list", "v*").stdout.split(), ["v0.8.1"])
+
 
 if __name__ == "__main__":
     unittest.main()

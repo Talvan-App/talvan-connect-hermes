@@ -6,7 +6,7 @@ The seat reports which version is running, and a merged plugin change can no lon
 
 - Every heartbeat carries `version`, the running plugin version. An older Talvan ignores it.
 - A pull request that changes runtime files (`plugin.yaml`, `talvan_linked/**`, root `__init__.py`, `pyproject.toml`, `scripts/**`) fails CI unless `plugin.yaml` moves above the base version. Docs, tests and workflows on their own need no bump.
-- On merge to main, a workflow creates the annotated `vX.Y.Z` tag and publishes the GitHub release from the matching CHANGELOG section when `plugin.yaml` is newer than the highest tag. A missing CHANGELOG heading fails the run.
+- On merge to main, a workflow creates the annotated `vX.Y.Z` tag and publishes the GitHub release from the matching CHANGELOG section when `plugin.yaml` is newer than the highest tag. A missing CHANGELOG heading fails the run. A push to main that changes runtime files without moving the version also fails that run, so a merged change cannot sit unshipped behind a green check.
 
 What to do: update, then restart the seat when it is idle.
 

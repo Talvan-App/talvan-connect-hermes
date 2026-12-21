@@ -7,6 +7,11 @@ on:
 permissions:
   contents: write
 
+# Two quick merges must not race: an older run could publish after a newer one.
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest

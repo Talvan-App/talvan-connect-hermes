@@ -16,9 +16,10 @@ import sys
 from pathlib import Path
 
 # What ships in the plugin and runs on a machine. Everything else (docs/**, *.md,
-# .github/**, tests/**) is housekeeping and does not force a release.
-RUNTIME_FILES = ("plugin.yaml", "__init__.py", "pyproject.toml")
-RUNTIME_PREFIXES = ("talvan_linked/", "scripts/")
+# .github/**, tests/**) is housekeeping and does not force a release. The rule
+# lives in scripts/publish_release.py so the push-to-main release run applies the
+# same one (scripts/ is sys.path[0] when this file runs as a script).
+from publish_release import is_runtime
 
 
 def parse_version(text: str) -> tuple[int, int, int]:
@@ -33,10 +34,6 @@ def manifest_version(text: str) -> str:
     if not found:
         raise ValueError("plugin.yaml has no version")
     return found.group(1).strip()
-
-
-def is_runtime(path: str) -> bool:
-    return path in RUNTIME_FILES or path.startswith(RUNTIME_PREFIXES)
 
 
 def git(root: Path, *args: str) -> str:
