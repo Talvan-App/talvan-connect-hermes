@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from mock_talvan import MockTalvan  # noqa: E402
+from talvan_linked import __version__, protocol, supervisor  # noqa: E402
 from talvan_linked.config import Settings  # noqa: E402
 from talvan_linked.supervisor import Seat  # noqa: E402
 
@@ -119,6 +120,22 @@ class CallsThenAnswer(SeatCase):
         # The second brief must carry the result Talvan returned.
         self.assertIn("Results of the action", self.briefs())
         self.assertIn("tracker_add_comment", self.briefs())
+
+
+class HeartbeatVersion(unittest.TestCase):
+    def test_the_heartbeat_carries_the_running_seat_version(self):
+        mock = MockTalvan()
+        base = mock.start()
+        try:
+            run = mock.queue_session("Which version is running?")
+            mock.runs[run["id"]] = mock.queued.pop(0)
+            protocol.Client(base, mock.token).heartbeat(run["id"], wait_seconds=0)
+            self.assertTrue(mock.heartbeat_bodies)
+            body = mock.heartbeat_bodies[-1]
+            self.assertEqual(body.get("version"), supervisor.VERSION)
+            self.assertEqual(body.get("version"), __version__)
+        finally:
+            mock.stop()
 
 
 class HeartbeatWhileThinking(SeatCase):

@@ -16,6 +16,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Optional
 
+from . import __version__
+
 
 class TalvanError(RuntimeError):
     """A non-2xx answer, or no answer at all."""
@@ -362,7 +364,11 @@ class Client:
 
     def heartbeat(self, run: str, wait_seconds: int = 0,
                   progress: Optional[dict] = None) -> dict:
-        body: dict[str, Any] = {"wait_seconds": max(0, min(25, int(wait_seconds)))}
+        body: dict[str, Any] = {
+            "wait_seconds": max(0, min(25, int(wait_seconds))),
+            # Which build is running this run (ENG-126). An older server ignores it.
+            "version": __version__,
+        }
         # What the turn is doing, for the page's one line. An older server ignores it.
         if progress:
             body["progress"] = progress

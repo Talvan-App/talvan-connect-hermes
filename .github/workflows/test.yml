@@ -51,10 +51,24 @@ jobs:
       - name: Version and settings parity
         run: python -m unittest tests.test_manifest -v
 
+  version-gate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      # A runtime change without a version bump would merge and never ship (ENG-126).
+      - name: Runtime changes move the version
+        run: python scripts/version_gate.py "${{ github.event.pull_request.base.sha }}"
+
   # One check to require in branch protection. Adding a matrix entry or a new job
   # does not silently weaken the gate: this job only goes green when they all do.
   ci-ok:
-    needs: [test, lint, manifest]
+    needs: [test, lint, manifest, version-gate]
     runs-on: ubuntu-latest
     steps:
       - run: echo "all required jobs passed"

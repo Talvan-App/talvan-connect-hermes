@@ -3,7 +3,8 @@
 
 It checks the things a tag would make permanent — the two versions agree, the
 CHANGELOG names this version, the tree is clean, the suite passes, and Hermes can
-still load the tree. It does not tag or push; RELEASING.md has those steps.
+still load the tree. It does not tag or push; merging to main does that through
+.github/workflows/release.yml (RELEASING.md has the rest).
 """
 
 from __future__ import annotations
@@ -97,8 +98,9 @@ def main() -> None:
     else:
         print(f"release-check: no {hermes} on PATH; skipped the loader check")
     print(f"\nrelease-check: {version} is ready.")
-    print("Next: tag the merge commit, push the tag, publish the GitHub release,")
-    print("then install from the tag in a throwaway HERMES_HOME (RELEASING.md).")
+    print("Next: open the PR, get ci-ok green, merge; the release workflow tags and")
+    print("publishes on main, then install from the tag in a throwaway HERMES_HOME")
+    print("(RELEASING.md).")
 
 
 if __name__ == "__main__":

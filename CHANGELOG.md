@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.2 — 2026-12-21
+
+The seat reports which version is running, and a merged plugin change can no longer sit unshipped (ENG-126).
+
+- Every heartbeat carries `version`, the running plugin version. An older Talvan ignores it.
+- A pull request that changes runtime files (`plugin.yaml`, `talvan_linked/**`, root `__init__.py`, `pyproject.toml`, `scripts/**`) fails CI unless `plugin.yaml` moves above the base version. Docs, tests and workflows on their own need no bump.
+- On merge to main, a workflow creates the annotated `vX.Y.Z` tag and publishes the GitHub release from the matching CHANGELOG section when `plugin.yaml` is newer than the highest tag. A missing CHANGELOG heading fails the run.
+
+What to do: update, then restart the seat when it is idle.
+
 ## 0.8.1 — 2026-12-20
 
 A stopped seat tells Talvan it is stopping, so Talvan marks the machine disconnected at once (ENG-105, ENG-130).
