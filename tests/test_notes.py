@@ -69,12 +69,13 @@ class Preflight(unittest.TestCase):
         self.assertEqual(len(problems), 2, problems)
         self.assertIn("call_1 (tracker_create_issue) `summary`", problems[0])
         self.assertIn("2 identifiers", problems[0])
-        self.assertIn("call_2 (tracker_comment_issue): no `why`", problems[1])
+        self.assertIn("call_2 (tracker_comment_issue): add a one-line `why`", problems[1])
+        self.assertIn("at most 200 characters", problems[1])
 
     def test_a_key_in_the_wrong_case_is_named(self):
         call = {"id": "call_2", "name": "tracker_create_issue", "input": {"title": "x", "summary": CLEAN, "Why": "File it."}}
         problems = notes.preflight([call], TOOLS)
-        self.assertEqual(problems[0], "call_2 (tracker_create_issue): key `Why` should be `why`. Talvan refuses a call with an unknown field.")
+        self.assertEqual(problems[0], "call_2 (tracker_create_issue): use `why` instead of `Why`. Talvan refuses fields it doesn't know.")
         self.assertEqual(len(problems), 2, "and the top-level why is missing too")
         ok = {"id": "call_2", "name": "tracker_create_issue", "input": {"title": "x", "summary": CLEAN, "Why": "File it."}, "why": "File it."}
         self.assertEqual(notes.preflight([ok], TOOLS), problems[:1])
@@ -109,6 +110,16 @@ class TheBrief(unittest.TestCase):
         self.assertIn("Do not redo the work", nudge)
         self.assertIn("my answer", nudge)
         self.assertIn("- call_1: no why", nudge)
+        self.assertIn("as it stands", nudge)
+
+    def test_a_refusal_names_the_next_move_without_blame(self):
+        said = notes.refusal("This sentence is " + "word " * 30 + "long.") or ""
+        self.assertIn("A note is three parts: one line, a short body", said)
+        self.assertIn("25 max", said)
+        self.assertIn("Move branch names, commits, checks and paths to `details`.", said)
+        long = notes.refusal("x" * (notes.MAX_SUMMARY + 1)) or ""
+        self.assertIn("the limit is 2000", long)
+        self.assertIn("Move the rest to `details`.", long)
 
 
 class SeatAsksBeforePosting(SeatCase):

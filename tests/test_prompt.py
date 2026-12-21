@@ -108,10 +108,24 @@ class BuildPrompt(unittest.TestCase):
         # ENG-77: the note on an issue is one line, a short body and `details`; the server
         # checks the summary, and the seat passes the identifiers to `details` on the retry.
         brief = build_prompt(self.ctx)
-        self.assertIn("the note is three parts", brief)
+        self.assertIn("has three parts: one line, a short body", brief)
         self.assertIn("`details`", brief)
         self.assertIn("ask once more", brief)
         self.assertNotIn("Plain, short", brief)
+
+    def test_the_brief_states_each_rule_once(self):
+        brief = build_prompt(self.ctx)
+        self.assertEqual(brief.count("25 words a sentence"), 1)
+        self.assertEqual(brief.lower().count("at most 12 calls"), 1)
+        self.assertEqual(brief.count("three parts"), 1)
+        self.assertNotIn("Rules for that block", brief)
+        self.assertNotIn("the note is three parts", brief)
+
+    def test_an_identical_seat_brief_and_system_text_are_carried_once(self):
+        brief = build_prompt({"context": "Same rules.", "system": "Same rules."})
+        self.assertEqual(brief.count("Same rules."), 1)
+        self.assertIn("## Your seat", brief)
+        self.assertNotIn("## House rules", brief)
 
     def test_a_refused_note_comes_back_with_its_counts_and_asks_again(self):
         # ENG-77: the brief says so under the results, so the run posts its note on the retry

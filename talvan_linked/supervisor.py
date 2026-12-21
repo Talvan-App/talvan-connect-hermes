@@ -1182,10 +1182,9 @@ class Seat:
                     attempts.append(attempt_usage or thinking.unknown_usage(turn.duration_ms))
                     log.warning("the turn's Talvan block was unusable (%s); asking once more", exc)
                     record("turn.unreadable_block", run=run, step=step_no, error=str(exc))
-                    nudge = (f"Your Talvan block could not be read: {exc}. If you still need Talvan to "
-                             "act, end with exactly one ```talvan fenced block holding "
-                             '{"calls": [...]} and nothing after it. If you do not, answer normally '
-                             "with no block.")
+                    nudge = (f"Your Talvan block couldn't be read: {exc}. If Talvan still needs to "
+                             "act, end with one ```talvan block holding "
+                             '{"calls": [...]} and nothing after it. If not, answer with no block.')
                     continue
                 # Check the calls the way Talvan will (ENG-77's note shape, the one-line why), and
                 # ask once more before posting rather than spend a step on a refusal. The last
@@ -1257,9 +1256,9 @@ class Seat:
                             f", {turn.error}" if turn.error else "")
                 record("turn.empty", run=run, step=step_no, duration_ms=turn.duration_ms,
                        events=turn.events, exit_code=turn.exit_code, error=turn.error)
-                nudge = ("Your previous turn ended with an empty message: you said nothing and asked "
-                         "Talvan for nothing. Say now, in plain prose, what you did and where the work "
-                         "stands. If Talvan has to act, end with the one fenced ```talvan block.")
+                nudge = ("Your last turn ended with an empty message: you said nothing and asked "
+                         "Talvan for nothing. Say now, in plain words, what you did and where the "
+                         "work stands. If Talvan needs to act, end with one ```talvan block.")
             else:
                 # Three turns on this model and nothing a person could read: with an order to try,
                 # the next model may still answer, so say why this one was left and move on.
@@ -1483,8 +1482,8 @@ class Seat:
                     refusal.get("reason"), row.get("asker_name") or row.get("asker_id") or "?", path)
         notify_owner("Talvan seat: an ask needs your approval",
                      f"{row.get('asker_name') or 'Someone'} asked: {row['task'][:120]}")
-        text = ("I am a personal agent, so I only act on asks from the person I belong to. Nothing "
-                "has been done. This ask has been passed to them to approve.")
+        text = ("I'm a personal agent, so I only take asks from the person I work for. I haven't "
+                "done anything. I've passed this ask to them for approval.")
         try:
             step_no = int(session.get("steps") or 0) + 1
             out = self.client.step(run, step_no, text, [])  # type: ignore[union-attr]

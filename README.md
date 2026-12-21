@@ -256,8 +256,8 @@ change the turn's task, its rules or what it may send.
    committed-but-unrun call is resumed first (`POST /resume`).
 3. A **normal Hermes turn** runs with `hermes chat --oneshot --format stream-json`
    — this profile's tools, memory and model. The brief is built from
-   `session.title`, `context`, `system`, the transcript, the tools, the budget
-   and any steer.
+   `task` (or `session.title`), `context`, `system`, the transcript, the tools,
+   the budget and any steer.
 4. The answer is posted as `{"step": session.steps + 1, "text": "…"}`. **No calls
    ends the session** — the normal finish here, because the turn did the work
    itself.

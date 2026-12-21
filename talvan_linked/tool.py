@@ -45,7 +45,7 @@ def _read(what: str, call) -> str:
     except Blocked as exc:
         # One plain sentence from Talvan is the whole answer: the switch is off, the read tool is
         # off, or the seat has read too often this minute.
-        return f"Talvan refused this read ({what}): {exc.message}"
+        return f"Talvan didn't allow this read ({what}): {exc.message}"
     except secrets.TokenError as exc:
         return f"No Talvan token is stored, so nothing can be read: {exc}"
     except TalvanError as exc:
