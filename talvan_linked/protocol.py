@@ -194,6 +194,27 @@ class Client:
         _, data = self._post("/v1/ai-agent-runtime/stopped", {}, timeout=3)
         return data or {}
 
+    def agents(self) -> dict:
+        """The seat's readable team, from the team directory:
+        ``{me, spawn_agents, may_read_agents, agents}``.
+
+        Each agent row carries ``id``, ``handle``, ``name``, ``job``, ``state``, ``products``,
+        ``accepts_delegation``, ``delegate_allowed`` and ``delegation_reason``. The same tvr_
+        token reads it; an older Talvan answers 404.
+        """
+        _, data = self._get("/v1/ai-agent-runtime/agents", timeout=20)
+        return data or {}
+
+    def needs_you(self, limit: int = 50) -> dict:
+        """What waits on the person: ``{rows, more, partial}`` (Needs-you slice 4).
+
+        Read as the person the seat acts for. Rows come doors first, then reviews, then stuck
+        runs, oldest wait first inside a group. Short timeout: this feeds `hermes talvan status`
+        and must never hold it up.
+        """
+        _, data = self._get("/v1/needs-you" + _query({"limit": limit}), timeout=2.5)
+        return data or {}
+
     def receipt(self, run: str) -> dict:
         """What a run did, read from the stored rows rather than its lease, so a run that ended and
         gave its lease back is still readable (ENG-45). Takes a run (`agr_…`) or the session

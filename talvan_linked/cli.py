@@ -161,12 +161,30 @@ def handle(args: argparse.Namespace) -> int:
 
 # --------------------------------------------------------------------- status
 
+def _waiting(settings) -> dict | None:
+    """What waits on the person in Talvan (Needs-you slice 4), for the status panel.
+
+    One best-effort read: no token, an older Talvan (404), a refusal or no network answers
+    None and the panel says nothing extra. Never raises and never slows status down.
+    """
+    try:
+        token, _source = secrets.read_token(supervisor.data_dir())
+        data = Client(settings.api_base, token).needs_you(limit=50)
+    except Exception:  # noqa: BLE001 - status must never fail on this read
+        return None
+    rows = data.get("rows") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return None
+    return guide.waiting_summary(rows)
+
+
 def _status(as_json: bool = False, verbose: bool = False) -> int:
     data = supervisor.effective_status()
     settings = load_settings()
     pending = len(supervisor.list_pending())
     drafts = len(list((supervisor.data_dir() / "drafts").glob("*.md")))
     alive = bool(data) and supervisor.pid_alive(data.get("pid"))
+    waiting = _waiting(settings)
     if as_json:
         print(json.dumps({
             "version": supervisor.VERSION,
@@ -176,6 +194,7 @@ def _status(as_json: bool = False, verbose: bool = False) -> int:
                          "owner_id": settings.owner_id, "owner_names": settings.owner_names,
                          "release_mode": settings.release_mode, "api_base": settings.api_base},
             "pending": pending, "drafts": drafts,
+            "waiting": waiting,
         }, indent=2, ensure_ascii=False))
         return 0
     if not data:
@@ -190,7 +209,7 @@ def _status(as_json: bool = False, verbose: bool = False) -> int:
         return 0
     print("\n".join(guide.status_lines(
         version=supervisor.VERSION, status=data, alive=alive, settings=settings,
-        pending=pending, drafts=drafts, verbose=verbose)))
+        pending=pending, drafts=drafts, verbose=verbose, waiting=waiting)))
     return 0
 
 

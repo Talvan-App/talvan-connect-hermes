@@ -76,6 +76,12 @@ def search_issues_handler(args: Optional[dict] = None) -> str:
     return _read("Tracker search", lambda c: c.issues(q))
 
 
+def agents_handler(args: Optional[dict] = None) -> str:
+    """The team this seat can read: handle, name, job, state, products, and whether each
+    accepts delegation. No arguments; no run, no step."""
+    return _read("team directory", lambda c: c.agents())
+
+
 def receipt_handler(args: Optional[dict] = None) -> str:
     args = args or {}
     run = str(args.get("run") or "").strip()
