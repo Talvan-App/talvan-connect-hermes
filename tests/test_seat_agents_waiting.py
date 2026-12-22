@@ -125,7 +125,7 @@ class SeatTeamAndWaitingCase(unittest.TestCase):
         self.assertEqual(len(got["rows"]), 3)
         method, path, _ = self.mock.requests[-1]
         self.assertEqual(method, "GET")
-        self.assertEqual(path, "/v1/needs-you?limit=3")
+        self.assertEqual(path, "/v1/ai-agent-runtime/needs-you?limit=3")
 
     # -- the counts ---------------------------------------------------------
     def test_the_counts_use_the_servers_group_when_it_sends_one(self):

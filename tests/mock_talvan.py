@@ -237,7 +237,7 @@ class MockTalvan:
                             status, body = mock.lookup_refusal
                             return self._json(status, body)
                         return self._json(200, mock.agents_directory)
-                    if self.path == "/v1/needs-you" or self.path.startswith("/v1/needs-you?"):
+                    if self.path == "/v1/ai-agent-runtime/needs-you" or self.path.startswith("/v1/ai-agent-runtime/needs-you?"):
                         if mock.needs_you_refusal:
                             status, body = mock.needs_you_refusal
                             return self._json(status, body)

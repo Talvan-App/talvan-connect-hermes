@@ -212,7 +212,7 @@ class Client:
         runs, oldest wait first inside a group. Short timeout: this feeds `hermes talvan status`
         and must never hold it up.
         """
-        _, data = self._get("/v1/needs-you" + _query({"limit": limit}), timeout=2.5)
+        _, data = self._get("/v1/ai-agent-runtime/needs-you" + _query({"limit": limit}), timeout=2.5)
         return data or {}
 
     def receipt(self, run: str) -> dict:
