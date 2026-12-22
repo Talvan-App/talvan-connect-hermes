@@ -57,7 +57,7 @@ itself off as the seat's own words.
 | `secrets.py` | token resolution and redaction | one order, one place to audit |
 | `boot.py` | launchd job | macOS-only packaging, must not leak into the loop |
 | `update.py` | the fingerprint of the plugin tree, and the watcher that reports a change once no run is in flight | an update is somebody else's job; when the seat starts running it is this file's (ENG-105) |
-| `guide.py` | the status panel and the words setup uses | the human screen is pinned by tests, separate from argv parsing |
+| `guide.py` | the status panel and the words setup uses | the human screen is pinned by tests, separate from argv parsing; `waiting_lines` reads the person's Needs-you counts and top item |
 | `cli.py` / `tool.py` | `hermes talvan …`, `/talvan`, `talvan_status` | operator surface; read-only except `setup`, `start`, `stop`, `restart`, `run`, `token`, `ask` |
 
 ## State on disk

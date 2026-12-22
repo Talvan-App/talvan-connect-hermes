@@ -218,15 +218,17 @@ open at a time, thirty an hour.
 
 Reading one issue used to mean a session, a claim, a model turn and a step: 20 to
 60 seconds, and it held the seat's only open job (ENG-64). Talvan now answers
-three reads for a `tvr_` token alone, with no run in between:
+three lookups and the team directory for a `tvr_` token alone, with no run in
+between:
 
 | tool | what it reads |
 | --- | --- |
 | `talvan_get_issue` | one issue and its comments |
 | `talvan_search_issues` | words and filters: team, project, status, assignee, delegate, updated since, label, priority, `mine` |
+| `talvan_agents` | the team this seat can read: handle, name, job, state, products, and whether each accepts delegation |
 | `talvan_receipt` | what a finished run did, from the stored rows |
 
-The same three are on the command line, as the person, which is the quickest way
+The same three lookups are on the command line, as the person, which is the quickest way
 to check the wiring:
 
 ```bash
@@ -293,7 +295,7 @@ change the turn's task, its rules or what it may send.
 | `hermes talvan logs` | the plugin log and launchd stdout/stderr |
 | `/talvan [status\|doctor]` | the same from a chat session |
 | `talvan_status` tool | the same for the model |
-| `talvan_get_issue` / `talvan_search_issues` / `talvan_receipt` tools | the three lookups, for the model, with no run |
+| `talvan_get_issue` / `talvan_search_issues` / `talvan_agents` / `talvan_receipt` tools | the lookups and the team directory, for the model, with no run |
 
 ## Settings
 

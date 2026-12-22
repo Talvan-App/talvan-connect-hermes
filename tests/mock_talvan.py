@@ -54,6 +54,15 @@ class MockTalvan:
         self.lookup_next_cursor: Optional[str] = None
         self.lookup_refusal: Optional[tuple[int, dict]] = None
         self.lookups_made: list[str] = []
+        # The team directory (ENG-170 follow-up) and the person's Needs-you list.
+        self.agents_directory: dict = {
+            "me": {"id": "agt_1", "handle": "fixer", "name": "Fixer"},
+            "spawn_agents": True,
+            "may_read_agents": True,
+            "agents": [],
+        }
+        self.needs_you_rows: list[dict] = []
+        self.needs_you_refusal: Optional[tuple[int, dict]] = None
         self.session: dict[str, Any] = {}
         self.sessions: dict[str, dict] = {}
         self.contexts: dict[str, dict] = {}
@@ -223,6 +232,17 @@ class MockTalvan:
                             "lookup": {"tool": "tracker_get_issue",
                                        "target": issue.get("identifier") or "ENG-1"},
                         })
+                    if self.path == "/v1/ai-agent-runtime/agents":
+                        if mock.lookup_refusal:
+                            status, body = mock.lookup_refusal
+                            return self._json(status, body)
+                        return self._json(200, mock.agents_directory)
+                    if self.path == "/v1/ai-agent-runtime/needs-you" or self.path.startswith("/v1/ai-agent-runtime/needs-you?"):
+                        if mock.needs_you_refusal:
+                            status, body = mock.needs_you_refusal
+                            return self._json(status, body)
+                        return self._json(200, {"rows": mock.needs_you_rows,
+                                                "more": False, "partial": []})
                 return self._json(404, {"error": "not found"})
 
             def do_POST(self):

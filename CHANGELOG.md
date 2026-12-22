@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.4 — 2026-12-22
+
+The seat can list its team, and `hermes talvan status` says what waits on you.
+
+- `GET /v1/ai-agent-runtime/agents` is now read as `Client.agents()` and offered to a turn as the `talvan_agents` tool: each agent's handle, name, job, state, products, and whether it accepts delegation. Same runtime token, same fence and same plain refusal sentence as the other lookups. Before this the seat had no way to see who it worked with.
+- `hermes talvan status` prints one line, the person's Needs-you list counted by group: `Waiting on Nathan: 3 (1 door, 1 review, 1 stuck)`, then the first item to act on (title and why, cut to 110 characters). An empty list says `Nothing is waiting on you.` `--json` carries the same numbers as `waiting`, or `null` when the read did not answer.
+- That read is best effort and short (2.5 s): no token, a refusal, an older Talvan or no network leaves the panel exactly as it was. It is a read only; decisions stay in Talvan's own routes.
+
+What to do: update, then restart the seat when it is idle.
+
 ## 0.8.2 — 2026-12-21
 
 The seat reports which version is running, and a merged plugin change can no longer sit unshipped (ENG-126).

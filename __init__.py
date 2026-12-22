@@ -124,6 +124,22 @@ def register(ctx):  # noqa: D401 - Hermes plugin API
         emoji="🗂️",
     )
     ctx.register_tool(
+        name="talvan_agents",
+        toolset="talvan",
+        schema={
+            "name": "talvan_agents",
+            "description": (
+                "List the agents in this seat's Talvan team: handle, name, job, state, "
+                "products, and whether each accepts delegation. Read between jobs; no run "
+                "and no step."
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        handler=tool.agents_handler,
+        description="List the agents on this Talvan team",
+        emoji="👥",
+    )
+    ctx.register_tool(
         name="talvan_receipt",
         toolset="talvan",
         schema={

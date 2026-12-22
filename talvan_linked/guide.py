@@ -9,6 +9,8 @@ Everything here is pure so the tests can pin the sentences without a socket or a
 
 from __future__ import annotations
 
+from typing import Optional
+
 from .config import Settings
 
 
@@ -82,8 +84,89 @@ def dead_thread_line(status: dict) -> str:
     return f"degraded: {count} stalled thread{'s' if count != 1 else ''} ({names})"
 
 
+def owner_first_name(settings: Settings) -> str:
+    """How the panel names the person the list waits on: a configured first name, else the
+    first word of the owner names, else "you"."""
+    display = str(getattr(settings, "owner_display_name", "") or "").strip()
+    if display:
+        return display
+    names = str(getattr(settings, "owner_names", "") or "").strip()
+    if names:
+        return names.split(",")[0].strip().split()[0]
+    return "you"
+
+
+def group_of(row: dict) -> str:
+    """A Needs-you row's group: the server's when it sends one, else mapped from the kind.
+
+    The fallback mirrors ``web/shared/lib/needs-you.ts`` ``groupOf``, so an older Talvan that
+    has not sent ``group`` yet lands in the same three groups: a door spends, sends, deletes or
+    goes public; a review waits on the person's words; a stuck run waits on one button.
+    """
+    group = str(row.get("group") or "").strip().lower()
+    if group in ("door", "review", "stuck"):
+        return group
+    kind = str(row.get("kind") or "")
+    if (kind in ("agents.approval", "agents.ship_gate", "support.ticket")
+            or (kind.startswith("tracker") and "change" in kind)):
+        return "door"
+    if (kind == "support.conversation"
+            or any(word in kind for word in ("brief", "review", "question"))):
+        return "review"
+    if any(word in kind for word in ("stall", "failed_start", "conflict")):
+        return "stuck"
+    return "review"
+
+
+def waiting_summary(rows: object) -> dict:
+    """The Needs-you rows as the numbers status shows: one count per group, and the first row
+    (the one to act on) as its title and why."""
+    items = ([row for row in rows if isinstance(row, dict)]
+             if isinstance(rows, (list, tuple)) else [])
+    counts = {"door": 0, "review": 0, "stuck": 0}
+    for row in items:
+        counts[group_of(row)] += 1
+    out: dict = {
+        "total": len(items),
+        "doors": counts["door"],
+        "reviews": counts["review"],
+        "stuck": counts["stuck"],
+    }
+    if items:
+        top = items[0]
+        out["top"] = {"title": _short(top.get("title"), 90), "why": _short(top.get("why"), 90)}
+    return out
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def waiting_lines(waiting: Optional[dict], owner: str = "you") -> list[str]:
+    """The one Needs-you list on the status panel: counts by group, and the one item to act on."""
+    if not waiting:
+        return []
+    total = int(waiting.get("total") or 0)
+    if total == 0:
+        return ["  Nothing is waiting on you."]
+    lines = [
+        f"  Waiting on {owner}: {total} "
+        f"({_count(int(waiting.get('doors') or 0), 'door')}, "
+        f"{_count(int(waiting.get('reviews') or 0), 'review')}, "
+        f"{_count(int(waiting.get('stuck') or 0), 'stuck')})"
+    ]
+    top = waiting.get("top")
+    if isinstance(top, dict):
+        said = " — ".join(part for part in (_short(top.get("title"), 60),
+                                            _short(top.get("why"), 60)) if part)
+        if said:
+            lines.append("    " + _short(said, 110))
+    return lines
+
+
 def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
-                 pending: int = 0, drafts: int = 0, verbose: bool = False) -> list[str]:
+                 pending: int = 0, drafts: int = 0, verbose: bool = False,
+                 waiting: Optional[dict] = None) -> list[str]:
     lines = [f"Talvan Connect {version}", ""]
     if not status:
         lines += [
@@ -107,6 +190,7 @@ def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
         degraded = dead_thread_line(status)
         if degraded:
             lines.append(_short(degraded.capitalize(), 110))
+        lines += waiting_lines(waiting, owner_first_name(settings))
         lines += ["", "Start it: hermes talvan start"]
     else:
         degraded = dead_thread_line(status)
@@ -142,6 +226,7 @@ def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
         if pending:
             needs.append(f"{pending} ask{'s' if pending != 1 else ''} waiting")
         lines.append(f"  Needs you      {', '.join(needs) if needs else 'nothing right now'}")
+        lines += waiting_lines(waiting, owner_first_name(settings))
         if status.get("last_error"):
             lines.append(f"  Last error     {_short(status['last_error'], 110)}")
         lines.append("")
