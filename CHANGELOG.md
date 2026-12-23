@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.0 — 2026-12-23
+
+An agent can set itself up from Talvan's one-time code, and never handles the token (docs/AGENT-SETUP.md).
+
+- New `hermes talvan connect --code <CODE>` trades the ten-minute, one-use pairing code
+  `POST /v1/ai-agent-runtime/pair` and then runs the normal guided setup with the token it
+  received: verifies it, writes the profile `.env` (0600), reads the owner from the token, sets
+  the mode, starts at login, prints what is running. A wrong, used or expired code names the next
+  move and writes nothing.
+- The pairing call needs no token, so the client no longer sends an empty `Authorization` header.
+- `docs/AGENT-SETUP.md`: a setup manual written for the agent, not the person — the person shares
+  the manual link and the one-time code; the agent installs the connector, connects, proves the
+  checks and reports back as `@handle`.
+
+What to do: update, then run `hermes talvan connect --code <code>` (or hand the manual to your agent).
+
 ## 0.8.2 — 2026-12-21
 
 The seat reports which version is running, and a merged plugin change can no longer sit unshipped (ENG-126).
