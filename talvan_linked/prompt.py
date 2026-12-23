@@ -190,6 +190,25 @@ def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
     budget = _budget(ctx)
     if budget:
         parts.append(f"## Budget\n{budget}")
+    gh = ctx.get("github") if isinstance(ctx.get("github"), dict) else {}
+    ws = ctx.get("talvan_workspace") if isinstance(ctx.get("talvan_workspace"), dict) else {}
+    if gh and ws:
+        repo = str(gh.get("repo") or "")
+        branch = str(ws.get("branch") or "")
+        remote = str(gh.get("remote") or f"https://github.com/{repo}.git")
+        lines = [
+            f"Repository: {repo} ({remote}).",
+            f"Your working directory is the lane {ws.get('worktree') or '(current)'} with branch "
+            f"{branch} already checked out. Work only on this branch; do not switch branches.",
+            "The run's GitHub token is in $TALVAN_GITHUB_TOKEN (also $GH_TOKEN for gh). It is "
+            "scoped to this repo, for one hour, to contents and pull requests only. Never print "
+            "it, never put it in a URL or command you show a person, never commit it.",
+            f"Commit your work on {branch}, then push it: `git push origin {branch}`. Open ONE "
+            "pull request against the default branch: `gh pr create --repo "
+            f"{repo} --head {branch}` (or the GitHub API). End your final message with the pull "
+            "request URL. Never merge a pull request; leave merging to a person.",
+        ]
+        parts.append("## Your repository and branch\n" + "\n".join(lines))
     if session.get("state_reason"):
         parts.append(f"## Why you were woken\n{session['state_reason']}")
 

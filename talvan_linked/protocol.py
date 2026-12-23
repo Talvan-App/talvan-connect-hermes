@@ -373,7 +373,8 @@ class Client:
         return data or {}
 
     def heartbeat(self, run: str, wait_seconds: int = 0,
-                  progress: Optional[dict] = None) -> dict:
+                  progress: Optional[dict] = None,
+                  workspace: Optional[dict] = None) -> dict:
         body: dict[str, Any] = {
             "wait_seconds": max(0, min(25, int(wait_seconds))),
             # Which build is running this run (ENG-126). An older server ignores it.
@@ -382,6 +383,10 @@ class Client:
         # What the turn is doing, for the page's one line. An older server ignores it.
         if progress:
             body["progress"] = progress
+        # Where this run's work lives (ENG-71): host, branch, worktree, pr_url. Kept for the
+        # next wake so a send-back resumes on the branch instead of starting again.
+        if workspace:
+            body["workspace"] = workspace
         _, data = self._post(
             f"/v1/ai-agent-runtime/runs/{urllib.parse.quote(run)}/heartbeat",
             body,
@@ -390,7 +395,7 @@ class Client:
         return data or {}
 
     def end(self, run: str, error: Optional[str] = None,
-            model_error: Optional[str] = None) -> dict:
+            model_error: Optional[str] = None, workspace: Optional[dict] = None) -> dict:
         """Give the run back. With ``error`` the session fails naming why it could not finish,
         instead of the turn vanishing; ``model_error`` marks a model/provider failure so Talvan
         records it as a lost turn on the issue (ENG-109). An older server ignores unknown fields."""
@@ -400,6 +405,8 @@ class Client:
             body["error"] = str(err)[:400]
         if model_error:
             body["model_error"] = str(model_error)[:400]
+        if workspace:
+            body["workspace"] = workspace
         _, data = self._post(f"/v1/ai-agent-runtime/runs/{urllib.parse.quote(run)}/end", body,
                              timeout=30)
         return data or {}

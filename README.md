@@ -302,6 +302,30 @@ change the turn's task, its rules or what it may send.
 | `talvan_status` tool | the same for the model |
 | `talvan_get_issue` / `talvan_search_issues` / `talvan_receipt` tools | the three lookups, for the model, with no run |
 
+## Coding seat: a lane, a branch, the run's GitHub token
+
+When Talvan's run context carries `github` (ENG-84: a synced Tracker issue, a trusted session,
+a linked repository) and `lanes_dir` is set, the seat turns the run into a small coding
+workstation:
+
+- **Lane**: the first free checkout under `lanes_dir` (`lane1`, `lane2` …) is claimed with an
+  exclusive lock for the run; a second concurrent run takes the next lane. Released on end.
+- **Branch**: a new branch under Talvan's `branch_prefix` (`seat/<handle>/<issue>-<run tail>`)
+  off the default branch, or the branch a resumed wake already owns (`wake.workspace.branch`).
+  A new branch starts clean; a resumed lane keeps its uncommitted work.
+- **Token**: the run's GitHub installation token goes to the turn as `TALVAN_GITHUB_TOKEN`
+  (also `GH_TOKEN` / `GITHUB_TOKEN` for `gh`) plus a private askpass script, so plain
+  `git push origin <branch>` and `gh pr create` work. It is never printed in the brief.
+- **Brief**: a `## Your repository and branch` section tells the model the repo, branch, work
+  directory, token env names, and the one-PR rule (never merge).
+- **Workspace**: every heartbeat and the end carries `workspace` (`host`, `branch`, `worktree`,
+  and `pr_url` once the reply names one), so Talvan keeps it and a send-back resumes there.
+- **Thread**: with `thread_continue: true`, a Talvan session keeps one Hermes thread
+  (`hermes chat --continue talvan-<session>`), so a follow-up or send-back keeps its context.
+
+Without `github` or without `lanes_dir` a run works exactly as before: the static `cwd`, no
+GitHub token, a fresh Hermes session per wake.
+
 ## Settings
 
 `plugins.entries.talvan-linked-seat.settings` — set them with
@@ -324,6 +348,9 @@ Secrets go to the profile's `.env`, never `config.yaml`.
 | `model` / `provider` | empty | fallback when Talvan sends no model order for the job; empty inherits the profile's default |
 | `toolsets` | empty | `-t` for the turn |
 | `cwd` | empty | `--in` for the turn |
+| `lanes_dir` | empty | the coding seat's ready checkouts (`lane1`, `lane2` …): each run claims one lane and a branch when Talvan sends a repository; empty keeps `cwd` |
+| `workspace_host` | empty | the machine name Talvan shows beside a run's branch; empty uses this machine's hostname |
+| `thread_continue` | false | continue the same Hermes thread for a Talvan session (`hermes chat --continue talvan-<session>`) |
 | `personal_agent` | false | only the owner's asks run |
 | `owner_id` | empty | the hard gate; the `asker.id` of the owner |
 | `owner_names` | empty | weaker fallback while `owner_id` is unknown |
@@ -340,6 +367,7 @@ Environment overrides: `TALVAN_API_BASE`, `TALVAN_WAIT_SECONDS`,
 `TALVAN_TURN_FIRST_EVENT`, `TALVAN_MAX_STEPS`, `TALVAN_STOP_GRACE`,
 `TALVAN_UPDATE_CHECK_SECONDS`, `TALVAN_CONCURRENCY`, `TALVAN_TURN_MODEL`,
 `TALVAN_TURN_PROVIDER`, `TALVAN_TURN_TOOLSETS`, `TALVAN_TURN_CWD`,
+`TALVAN_LANES_DIR`, `TALVAN_WORKSPACE_HOST`, `TALVAN_THREAD_CONTINUE`,
 `TALVAN_PERSONAL_AGENT`, `TALVAN_OWNER_ID`, `TALVAN_OWNER_NAMES`,
 `TALVAN_OWNER_DISPLAY_NAME`, `TALVAN_LABELS_DB`, `TALVAN_RELEASE_MODE`,
 `TALVAN_DRAFT_FOR`, `TALVAN_GUEST_TOOLSETS`, `TALVAN_GRANTS_PATH`,

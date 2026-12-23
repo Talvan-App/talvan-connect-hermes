@@ -111,12 +111,13 @@ def _hermes_base() -> list[str]:
 def hermes_argv(settings: Settings, query_file: str = "<brief>",
                 extra: Optional[list[str]] = None, source: str = "",
                 model: Optional[str] = None, provider: Optional[str] = None,
-                usage_file: str = "") -> list[str]:
+                usage_file: str = "", continue_name: str = "") -> list[str]:
     """The argv for one turn.
 
     ``model`` and ``provider`` pin the model Talvan's order names for this job; left out, the
     seat's own settings decide, exactly as before. ``usage_file`` is where Hermes writes the
-    ledger the step's cost is read from.
+    ledger the step's cost is read from. ``continue_name`` resumes the named Hermes session (and
+    creates it on the first turn), so one Talvan session keeps one thread across wakes.
     """
     argv = _hermes_base()
     if usage_file:
@@ -135,6 +136,8 @@ def hermes_argv(settings: Settings, query_file: str = "<brief>",
         # the source is resolved by `run_turn`, not hardcoded.
         "--source", (source or getattr(settings, "session_source", "") or DEFAULT_SOURCE),
     ]
+    if continue_name:
+        args += ["--continue", continue_name, "--create-if-missing"]
     chosen_model = settings.model if model is None else model
     chosen_provider = settings.provider if provider is None else provider
     if chosen_model:
@@ -190,11 +193,13 @@ def run_turn(prompt: str, settings: Settings, cancel: Optional[threading.Event] 
              timeout: Optional[float] = None, idle: Optional[float] = None,
              first_event: Optional[float] = None,
              progress: Optional[Progress] = None,
-             model: Optional[str] = None, provider: Optional[str] = None) -> TurnResult:
+             model: Optional[str] = None, provider: Optional[str] = None,
+             continue_name: str = "", extra_env: Optional[dict] = None) -> TurnResult:
     """Run one turn, negotiating the session source when the gateway refuses the configured one.
 
     ``model`` and ``provider`` pin the model for this turn (the order Talvan sent); left out, the
-    seat's own settings decide.
+    seat's own settings decide. ``extra_env`` is merged into the turn's environment (a coding
+    seat's run token, workspace paths). ``continue_name`` continues that Hermes session by name.
     """
     wanted = (str(getattr(settings, "session_source", "") or "").strip() or DEFAULT_SOURCE)
     deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
@@ -204,7 +209,7 @@ def run_turn(prompt: str, settings: Settings, cancel: Optional[threading.Event] 
         try:
             return _run_once(prompt, settings, source, cancel=cancel, timeout=left, idle=idle,
                              first_event=first_event, progress=progress, model=model,
-                             provider=provider)
+                             provider=provider, continue_name=continue_name, extra_env=extra_env)
         except TurnError as exc:
             if "does not support source" not in str(exc):
                 raise
@@ -219,7 +224,8 @@ def _run_once(prompt: str, settings: Settings, source: str,
               cancel: Optional[threading.Event] = None, timeout: Optional[float] = None,
               idle: Optional[float] = None, first_event: Optional[float] = None,
               progress: Optional[Progress] = None,
-              model: Optional[str] = None, provider: Optional[str] = None) -> TurnResult:
+              model: Optional[str] = None, provider: Optional[str] = None,
+              continue_name: str = "", extra_env: Optional[dict] = None) -> TurnResult:
     """Run one turn. Raises TurnError when the turn produced no final message.
 
     The turn stops on silence, not on its length: ``idle`` seconds with no stream event once one
@@ -244,11 +250,13 @@ def _run_once(prompt: str, settings: Settings, source: str,
     usage_fd, usage_path = tempfile.mkstemp(prefix="talvan-usage-", suffix=".json")
     os.close(usage_fd)
     argv = hermes_argv(settings, query_file=brief_path, source=source, model=model,
-                       provider=provider, usage_file=usage_path)
+                       provider=provider, usage_file=usage_path, continue_name=continue_name)
 
     env = dict(os.environ)
     env["HERMES_HOME"] = env.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
     env["TALVAN_TURN"] = "1"
+    if extra_env:
+        env.update({str(k): str(v) for k, v in extra_env.items() if v is not None})
 
     try:
         # Binary, unbuffered pipes: a TextIOWrapper reads ahead into its own buffer, so `select`

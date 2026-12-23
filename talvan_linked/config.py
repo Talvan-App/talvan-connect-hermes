@@ -38,6 +38,13 @@ DEFAULTS: dict[str, Any] = {
     "provider": "",
     "toolsets": "",
     "cwd": "",
+    # The coding seat: checkouts under lanes_dir (lane1, lane2 ...) are claimed one per run.
+    # Empty keeps the single `cwd` behaviour above.
+    "lanes_dir": "",
+    # The name Talvan's page shows for the machine a workspace runs on. Empty uses the hostname.
+    "workspace_host": "",
+    # Continue the same Hermes thread for a Talvan session (hermes chat --continue <name>).
+    "thread_continue": False,
     # Whose agent this is. A personal seat holds the owner's files, memory and shell, so a wake
     # asked by anyone else is refused and recorded for the owner instead of being run.
     "personal_agent": False,
@@ -88,6 +95,9 @@ ENV_OVERRIDES = {
     "provider": "TALVAN_TURN_PROVIDER",
     "toolsets": "TALVAN_TURN_TOOLSETS",
     "cwd": "TALVAN_TURN_CWD",
+    "lanes_dir": "TALVAN_LANES_DIR",
+    "workspace_host": "TALVAN_WORKSPACE_HOST",
+    "thread_continue": "TALVAN_THREAD_CONTINUE",
     "personal_agent": "TALVAN_PERSONAL_AGENT",
     "owner_id": "TALVAN_OWNER_ID",
     "owner_names": "TALVAN_OWNER_NAMES",
@@ -103,7 +113,7 @@ ENV_OVERRIDES = {
 _INT_KEYS = ("wait_seconds", "heartbeat_seconds", "turn_timeout_seconds",
              "turn_idle_seconds", "turn_first_event_seconds", "max_steps_per_wake",
              "stop_grace_seconds", "update_check_seconds")
-_BOOL_KEYS = ("personal_agent",)
+_BOOL_KEYS = ("personal_agent", "thread_continue")
 
 
 def _as_bool(value: Any) -> bool:
@@ -128,6 +138,9 @@ class Settings:
     provider: str = ""
     toolsets: str = ""
     cwd: str = ""
+    lanes_dir: str = ""
+    workspace_host: str = ""
+    thread_continue: bool = False
     personal_agent: bool = False
     owner_id: str = ""
     owner_names: str = ""
@@ -160,6 +173,9 @@ class Settings:
         self.provider = str(self.provider or "").strip()
         self.toolsets = str(self.toolsets or "").strip()
         self.cwd = str(self.cwd or "").strip()
+        self.lanes_dir = str(self.lanes_dir or "").strip()
+        self.workspace_host = str(self.workspace_host or "").strip()
+        self.thread_continue = _as_bool(self.thread_continue)
         self.personal_agent = _as_bool(self.personal_agent)
         self.owner_id = str(self.owner_id or "").strip()
         self.owner_names = ", ".join(
