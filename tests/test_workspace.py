@@ -67,6 +67,38 @@ class Workspace(unittest.TestCase):
         again.release()
         b.release()
 
+    def test_seat_prefix_slugs_the_handle(self):
+        self.assertEqual(workspace.seat_prefix("Patch"), "seat/patch/")
+        self.assertEqual(workspace.seat_prefix("  Triage Bot "), "seat/triage-bot/")
+        self.assertEqual(workspace.seat_prefix(""), "seat/agent/")
+
+    def test_a_coding_run_without_a_token_gets_a_local_lane_and_branch(self):
+        lane = self.lanes / "lane2"
+        gh = {"branch_prefix": workspace.seat_prefix("patch")}
+        ws = workspace.prepare(lane, gh, resume=False, run="agr_abc123456789",
+                               task="ENG-194: Needs you", settings=Settings())
+        self.assertEqual(ws["branch"], "seat/patch/eng-194-23456789")
+        self.assertEqual(git(lane, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), ws["branch"])
+        ws["no_github"] = True
+        env = workspace.turn_env(gh, ws, lane)
+        self.assertNotIn("TALVAN_GITHUB_TOKEN", env)
+        self.assertNotIn("GIT_ASKPASS", env, "no askpass when there is no run token")
+        self.assertEqual(env["TALVAN_WORKSPACE_NO_GITHUB"], "1")
+
+    def test_brief_without_a_token_names_the_branch_and_the_honest_stop(self):
+        ctx = {
+            "agent": {"name": "Patch", "handle": "patch"},
+            "session": {"title": "ENG-194", "product": "tracker"},
+            "task": "Work on ENG-194",
+            "talvan_workspace": {"branch": "seat/patch/eng-194-abc", "worktree": "/w/lane2",
+                                 "host": "Mac Studio", "no_github": True},
+        }
+        brief = prompt_mod.build_prompt(ctx)
+        self.assertIn("## Your repository and branch (no run token)", brief)
+        self.assertIn("seat/patch/eng-194-abc", brief)
+        self.assertIn("If pushing is refused", brief)
+        self.assertIn("Never merge a pull request", brief)
+
     def test_branch_name_leads_with_the_issue(self):
         self.assertEqual(
             workspace.branch_name("seat/patch/", "agr_abc123456789", "ENG-193: fix it"),

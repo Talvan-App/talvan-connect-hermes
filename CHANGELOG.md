@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.11.0 — 2026-12-23
+
+Coding runs without a run GitHub token still get a lane and their own branch (the fallback path).
+
+- **Automatic for Tracker-issue runs**: when the run context has no `github` (repo not linked,
+  main not protected, app permissions missing) and `lanes_dir` is set, the seat still claims a
+  lane, cuts `seat/<handle>/<issue>-<run tail>` from `origin/main`, and reports `workspace`.
+- **Local credentials, not an empty askpass**: without a token, `git_env`/`turn_env` leave
+  `GIT_ASKPASS` and `GH_TOKEN` alone, so a machine's own `gh` credential helper or `GH_TOKEN`
+  can push. `TALVAN_WORKSPACE_NO_GITHUB=1` tells the turn which path it is on.
+- **Brief**: new `## Your repository and branch (no run token)` section (work the branch, commit,
+  push if credentials work, otherwise say so plainly and name the branch; never merge).
+- **Events/log**: `workspace.ready` gains `token: true|false`; `workspace.no_github` records the
+  next move (link repo · Protect main · app needs Contents + Administration write) and a
+  warning is logged. A failed `git fetch` is tolerated only when no token was handed over.
+- `workspace.seat_prefix(handle)` shared with Talvan's slug rules. Tests: 280 pass here (3 new; test_setup needs `hermes pm repair` on this machine).
+
 ## 0.10.0 — 2026-12-23
 
 The coding seat: a lane, a branch and the run's GitHub token, so Patch does issue → code → check → PR.

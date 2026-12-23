@@ -326,6 +326,28 @@ workstation:
 Without `github` or without `lanes_dir` a run works exactly as before: the static `cwd`, no
 GitHub token, a fresh Hermes session per wake.
 
+### When Talvan hands no GitHub token (a Tracker-issue run with no `github`)
+
+Talvan mints a run token only when the issue's repo is linked, the session is trusted, and
+GitHub agrees to it — main protected by Talvan's ruleset, the app holding `Contents: write` and
+`Administration: write`. When any of that is missing, the run context has no `github`. A
+Tracker-issue run (`session.origin.kind == "tracker_issue"`) is still a coding run, so with
+`lanes_dir` set the seat:
+
+- claims a lane (so concurrent runs still never share a tree), resets it and cuts a branch under
+  this seat's own prefix (`seat/<handle>/<issue>-<run tail>`) from `origin/main`;
+- sets no token and no askpass — git and `gh` fall back to whatever credentials the machine
+  already has, so a local `GH_TOKEN` or a configured `gh` credential helper still pushes;
+- tells the brief `## Your repository and branch (no run token)`: work on this branch, commit,
+  push if this machine's credentials work, otherwise say so plainly and name the branch;
+- records `workspace.no_github` (next move: in Talvan, link the repo to the issue's team, press
+  Protect main, and give the GitHub App Contents: write and Administration: write) and logs a
+  warning. `workspace.ready` carries `token: true|false`.
+
+No extra setting: the fallback is automatic for any Tracker-issue run without a token. A failed
+`git fetch` is tolerated only in this no-token mode (a lane with no credentials still branches
+from the `origin/main` it already has); with a run token a failed fetch still fails the lane.
+
 ## Settings
 
 `plugins.entries.talvan-linked-seat.settings` — set them with
