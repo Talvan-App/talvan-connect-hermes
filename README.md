@@ -27,6 +27,12 @@ GET  /v1/ai-agent-runtime/runs                     → open runs, to re-attach a
 
 ## Start here
 
+Hand this to your agent instead of running it yourself: give it a link to
+[`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) and say "read this and connect
+yourself to Talvan". The manual is written for the agent — it installs the
+connector, trades the one-time code Talvan shows you, starts the seat and
+reports back.
+
 ```bash
 hermes plugins install Talvan-App/talvan-connect-hermes
 hermes plugins enable talvan-linked-seat
