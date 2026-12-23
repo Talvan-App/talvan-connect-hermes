@@ -17,6 +17,7 @@ class MockTalvan:
     def __init__(self, token: str = "tvr_test_token_1234", paused: bool = False):
         self.token = token
         self.paused = paused
+        self.pair_codes = {"PAIR-CODE": token}
         self.lock = threading.Lock()
         self.runs: dict[str, dict] = {}
         self.queued: list[dict] = []
@@ -181,6 +182,7 @@ class MockTalvan:
                         return self._json(200, {"runtime": {"id": "rt_1", "name": "Test Mac"},
                                                  "agent": {"id": "agt_1", "name": "Fixer",
                                                            "handle": "fixer", "state": "active",
+                                                           "owner_id": "usr_owner",
                                                            "runtime": "linked"}})
                     if self.path == "/v1/ai-agent-runtime/runs":
                         return self._json(200, {"runs": list(mock.runs.values())})
@@ -226,6 +228,21 @@ class MockTalvan:
                 return self._json(404, {"error": "not found"})
 
             def do_POST(self):
+                if self.path == "/v1/ai-agent-runtime/pair":
+                    body = self._body()
+                    with mock.lock:
+                        mock.requests.append(("POST", self.path, body))
+                        token = mock.pair_codes.pop(str(body.get("code") or "").strip(), None)
+                    if not token:
+                        return self._json(400, {
+                            "error": "That code has expired or was already used. "
+                                     "Make a new one in Talvan."})
+                    return self._json(200, {
+                        "token": token,
+                        "runtime": {"id": "rt_1", "name": "Test Mac"},
+                        "agent": {"id": "agt_1", "name": "Fixer", "handle": "fixer",
+                                  "owner_id": "usr_owner", "state": "active", "runtime": "linked"},
+                    })
                 if not self._auth():
                     return
                 body = self._body()
