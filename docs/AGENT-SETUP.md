@@ -51,37 +51,19 @@ Already installed? Update instead:
 hermes plugins update talvan-linked-seat
 ```
 
-## Step 3 — Trade the code for the token
+## Step 3 — Connect with the code (one command)
 
 ```bash
-curl -sS -X POST https://api.talvan.app/v1/ai-agent-runtime/pair \
-  -H 'content-type: application/json' \
-  -d '{"code":"<CODE>"}'
+hermes talvan connect --code <CODE>
 ```
 
-The answer is JSON like `{"token":"tvr_…","runtime":{…},"agent":{"name":"…","handle":"…","owner_id":"…"}}`.
+That trades the code with Talvan, verifies the token, stores it in the profile's `.env` (mode 0600), reads the owner from the token, starts the seat at login, and prints the setup summary. **You never see the token.** Check the returned name and handle with the person: "I'm connecting as Patch (@patch). Correct?"
 
-- **Never print the token in chat, logs or a browser; never write it anywhere except the plugin's own `.env` (Step 4).**
-- Check the returned `agent.name` and `agent.handle` with the person: "I'm connecting as Patch (@patch). Correct?"
-- If the person gave you a token instead of a code, skip this step and go to Step 4.
 - "That code has expired or was already used" → ask for a fresh code (one retry only).
+- Ask the person before changing the defaults: `--owner-id usr_…`, `--mode draft` (other people's messages wait for the owner's approval), `--mode refuse` (only the owner / team can ask), `--no-boot` (do not start at login).
+- If the plugin is older than 0.9.0, update first: `hermes plugins update talvan-linked-seat`. On an older build, the fallback is `POST https://api.talvan.app/v1/ai-agent-runtime/pair` with `{"code":"<CODE>"}`, then pipe the returned `token` into `hermes talvan setup --token-stdin --yes` (never print it).
 
-## Step 4 — Save it and configure the seat
-
-```bash
-printf '%s' "$TOKEN" | hermes talvan setup --token-stdin --yes
-```
-
-That stores the token in the profile's `.env` (mode 0600), reads the owner from the token, sets other people to **approve-first** when the agent has an owner (otherwise refuses), starts the seat at login and verifies the token.
-
-Ask the person before changing any of these from the defaults:
-
-- `--owner-id usr_…` — who owns the seat.
-- `--mode draft` — other people's messages wait for the owner's approval in Talvan.
-- `--mode refuse` — only the owner can ask (or the seat is team-owned).
-- `--no-boot` — do not start at login.
-
-## Step 5 — Prove it works
+## Step 4 — Prove it works
 
 ```bash
 hermes talvan status --json      # running, idle, pid, version
@@ -91,7 +73,7 @@ hermes talvan doctor --turn-check   # optional: proves the model answers
 
 Fix every problem `doctor` names (it prints a `Fix:` line for each). If the model row fails, tell the person which provider/model route failed and ask which to use — don't install models or change keys without asking.
 
-## Step 6 — Report back, in this shape
+## Step 5 — Report back, in this shape
 
 > Connected to Talvan as **<Name> (@handle)** on <machine>. It starts at login and checks passed: signed in, reachable, model answers, disk, version.
 > Only the owner can ask it things / Others can ask, and the owner approves each ask.
@@ -115,7 +97,8 @@ Fix every problem `doctor` names (it prints a `Fix:` line for each). If the mode
 | `hermes: command not found` | Hermes not installed or not on PATH | Stop; tell the person the connector needs Hermes Agent |
 | `doctor` says model failed | no model/provider or model not running | Ask the person which model to use; fix the setting they choose |
 | `doctor` says disk low | under the free-space floor | Ask the person to free space; do not delete files yourself |
-| `hermes talvan setup` says no token came on stdin | command was piped wrong | Re-run with `printf '%s' "$TOKEN" | …` and check `$TOKEN` is set |
+| `hermes talvan connect` says no code | the command was run without `--code` | Ask the person for the code from Talvan and pass `--code <CODE>` |
+| `hermes talvan setup` says no token came on stdin | fallback command was piped wrong | Re-run with `printf '%s' "$TOKEN" | …` and check `$TOKEN` is set |
 | "it is working now; settings apply at next start" | a run is in flight | `hermes talvan restart` once idle (it refuses while working) |
 
 ---
