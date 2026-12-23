@@ -209,6 +209,19 @@ def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
             "request URL. Never merge a pull request; leave merging to a person.",
         ]
         parts.append("## Your repository and branch\n" + "\n".join(lines))
+    elif ws:
+        branch = str(ws.get("branch") or "")
+        lines = [
+            f"Talvan handed this run no GitHub token. Your working directory is the lane "
+            f"{ws.get('worktree') or '(current)'} with branch {branch} already checked out "
+            "(cut from origin/main). Work only on this branch; do not switch branches.",
+            "The change and a commit on this branch are the work. If this machine's own git and "
+            "gh credentials work, push the branch (`git push origin " + branch + "`) and open "
+            "ONE pull request against the default branch with `gh pr create`, ending your "
+            "message with its URL. If pushing is refused, say so plainly, name the branch and "
+            "the commit, and stop there. Never merge a pull request.",
+        ]
+        parts.append("## Your repository and branch (no run token)\n" + "\n".join(lines))
     if session.get("state_reason"):
         parts.append(f"## Why you were woken\n{session['state_reason']}")
 

@@ -1567,10 +1567,15 @@ class Seat:
                 log.warning("run %s: the asker was matched by display name; set owner_id to "
                             "this asker's id (%s) for a hard gate", run, asker.get("id") or "?")
             # The coding seat: claim a lane, cut a branch and hand the turn the run's GitHub
-            # token. Without a repository (or without lanes_dir) a run works exactly as before.
+            # token. A Tracker-issue run whose context has no `github` (the issue's repo is not
+            # linked, or GitHub refused a token because main is not protected / the app lacks
+            # permissions) still gets a lane and its own branch under the seat's prefix, so it
+            # works in isolation and falls back to this machine's own git credentials.
             meta = self.wake_meta(run)
             github = ctx.get("github") if isinstance(ctx.get("github"), dict) else None
-            if github and self.settings.lanes_dir:
+            origin = session.get("origin") if isinstance(session.get("origin"), dict) else {}
+            on_issue = origin.get("kind") == "tracker_issue"
+            if self.settings.lanes_dir and (github or on_issue):
                 try:
                     pool = workspace_mod.LanePool(self.settings.lanes_dir)
                     lane = pool.acquire(cancel=hb.cancel_event)
@@ -1582,18 +1587,32 @@ class Seat:
                     log.info("run %s: cancelled while waiting for a lane", run)
                     return
                 if lane is not None:
+                    gh = github or {
+                        "branch_prefix": workspace_mod.seat_prefix(str(agent.get("handle") or ""))
+                    }
                     try:
                         ws = workspace_mod.prepare(
-                            lane.path, github, resume=bool(meta.get("resume")),
+                            lane.path, gh, resume=bool(meta.get("resume")),
                             prev_workspace=meta.get("workspace") or {}, run=run,
                             task=str(ctx.get("task") or ""),
                             title=str(session.get("title") or ""), settings=self.settings)
+                        if not github:
+                            ws = {**ws, "no_github": True}
                         lane_cwd = str(lane.path)
-                        extra_env = workspace_mod.turn_env(github, ws, lane.path)
+                        extra_env = workspace_mod.turn_env(gh, ws, lane.path)
                         hb.set_workspace(ws)
                         ctx = {**ctx, "talvan_workspace": ws, "wake": meta}
                         record("workspace.ready", run=run, branch=ws.get("branch"),
-                               lane=lane.name, host=ws.get("host"))
+                               lane=lane.name, host=ws.get("host"), token=bool(github))
+                        if not github:
+                            log.warning(
+                                "run %s: no GitHub token in the run context; using lane %s on "
+                                "branch %s with this machine's own credentials", run, lane.name,
+                                ws.get("branch"))
+                            record("workspace.no_github", run=run, branch=ws.get("branch"),
+                                   next="Talvan: link the repo to the issue's team, press "
+                                        "Protect main, and give the app Contents: write and "
+                                        "Administration: write")
                     except workspace_mod.WorkspaceError as exc:
                         log.warning("run %s: workspace not ready: %s", run, exc)
                         record("workspace.failed", run=run, error=str(exc)[:300])

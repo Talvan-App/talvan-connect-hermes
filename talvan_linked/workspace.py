@@ -89,6 +89,13 @@ class LanePool:
         return None
 
 
+def seat_prefix(handle: str) -> str:
+    """The branch prefix this seat may push to: ``seat/<handle>/`` (same slug as Talvan's)."""
+    slug = "".join(c if (c.isalnum() or c == "-") else "-" for c in str(handle or "").strip().lower())
+    slug = slug.strip("-") or "agent"
+    return f"seat/{slug}/"
+
+
 def issue_ref(task: str = "", title: str = "") -> str:
     """The issue key for a branch name: ``eng-193``, or empty."""
     for text in (task, title):
@@ -126,15 +133,20 @@ def _askpass(lanes_dir: Path) -> Path:
 
 
 def git_env(github: dict, lanes_dir: Path) -> dict:
-    """The environment git and gh need: the token (for gh) and an askpass (for git)."""
+    """The environment git and gh need.
+
+    With a run token: the token (for gh) and our askpass (for git). Without one (a coding run
+    whose repository had no GitHub access): leave gh/git to whatever credentials this machine
+    already has — an askpass reading an empty token would break a working git credential helper.
+    """
     env = dict(os.environ)
     token = str((github or {}).get("token") or "").strip()
     if token:
         env["TALVAN_GITHUB_TOKEN"] = token
         env["GH_TOKEN"] = token
         env["GITHUB_TOKEN"] = token
+        env["GIT_ASKPASS"] = str(_askpass(lanes_dir))
     env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_ASKPASS"] = str(_askpass(lanes_dir))
     return env
 
 
@@ -169,7 +181,13 @@ def prepare(lane_path: Path, github: dict, *, resume: bool = False,
     """Fetch, choose the branch, and leave the lane ready. Returns the workspace record."""
     lanes_dir = lane_path.parent
     env = git_env(github, lanes_dir)
-    _git(lane_path, ["fetch", "origin", "--prune", "--quiet"], env)
+    try:
+        _git(lane_path, ["fetch", "origin", "--prune", "--quiet"], env)
+    except WorkspaceError:
+        # With a run token a failed fetch is a real failure. Without one, the lane may simply
+        # have no credentials; branch from the origin/main it already has if it has one.
+        if str(github.get("token") or "").strip():
+            raise
     prefix = str(github.get("branch_prefix") or "")
     prev_branch = str((prev_workspace or {}).get("branch") or "").strip()
     branch = ""
@@ -208,9 +226,12 @@ def turn_env(github: dict, ws: dict, lane_path: Path) -> dict:
         "TALVAN_GITHUB_REPO": str(github.get("repo") or ""),
         "TALVAN_GITHUB_REMOTE": str(github.get("remote") or ""),
         "TALVAN_BRANCH_PREFIX": str(github.get("branch_prefix") or ""),
-        "GIT_ASKPASS": str(env.get("GIT_ASKPASS") or ""),
         "GIT_TERMINAL_PROMPT": "0",
     }
+    if ws.get("no_github"):
+        extra["TALVAN_WORKSPACE_NO_GITHUB"] = "1"
+    if env.get("GIT_ASKPASS"):
+        extra["GIT_ASKPASS"] = str(env["GIT_ASKPASS"])
     for key in ("TALVAN_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         if env.get(key):
             extra[key] = env[key]
