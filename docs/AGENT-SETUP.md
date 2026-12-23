@@ -57,7 +57,7 @@ hermes plugins update talvan-linked-seat
 hermes talvan connect --code <CODE>
 ```
 
-That trades the code with Talvan, verifies the token, stores it in the profile's `.env` (mode 0600), reads the owner from the token, starts the seat at login, and prints the setup summary. **You never see the token.** Check the returned name and handle with the person: "I'm connecting as Patch (@patch). Correct?"
+That trades the code with Talvan, verifies the token, stores it in the profile's `.env` (mode 0600), reads the owner from the token, starts the seat at login, and prints the setup summary. **You never see the token.** Other people are refused by default; pass `--mode draft` to let them ask (the owner approves each ask in Talvan). Check the returned name and handle with the person: "I'm connecting as Patch (@patch). Correct?"
 
 - "That code has expired or was already used" → ask for a fresh code (one retry only).
 - Ask the person before changing the defaults: `--owner-id usr_…`, `--mode draft` (other people's messages wait for the owner's approval), `--mode refuse` (only the owner / team can ask), `--no-boot` (do not start at login).

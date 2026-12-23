@@ -69,7 +69,7 @@ class Connect(unittest.TestCase):
         if self.written:
             self.assertEqual(self.written.get("owner_id"), "usr_owner")
             self.assertEqual(self.written.get("personal_agent"), "true")
-            self.assertEqual(self.written.get("release_mode"), "draft")
+            self.assertEqual(self.written.get("release_mode"), "refuse")
 
     def test_a_used_or_expired_code_names_the_next_move(self):
         rc, out, err = self.run_connect("WRONG-CODE")

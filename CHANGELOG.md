@@ -6,8 +6,9 @@ An agent can set itself up from Talvan's one-time code, and never handles the to
 
 - New `hermes talvan connect --code <CODE>` trades the ten-minute, one-use pairing code
   `POST /v1/ai-agent-runtime/pair` and then runs the normal guided setup with the token it
-  received: verifies it, writes the profile `.env` (0600), sets owner and mode, starts at login,
-  prints what is running. A wrong, used or expired code names the next move and writes nothing.
+  received: verifies it, writes the profile `.env` (0600), reads the owner from the token, sets
+  the mode, starts at login, prints what is running. A wrong, used or expired code names the next
+  move and writes nothing.
 - The pairing call needs no token, so the client no longer sends an empty `Authorization` header.
 - `docs/AGENT-SETUP.md`: a setup manual written for the agent, not the person — the person shares
   the manual link and the one-time code; the agent installs the connector, connects, proves the
