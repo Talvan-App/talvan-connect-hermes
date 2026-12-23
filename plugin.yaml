@@ -1,5 +1,5 @@
 name: talvan-linked-seat
-version: "0.9.0"
+version: "0.10.0"
 label: Talvan Connect
 manifest_version: 2
 description: Run a Talvan agent seat on this machine — one outbound long-poll and a 25 s heartbeat per concurrent run, and a real Hermes turn per wake. Talvan keeps the work and the record; this machine does the thinking.
@@ -94,6 +94,21 @@ config_schema:
     default: ""
     label: Working directory
     description: "Where the turn runs. Empty uses this profile's home."
+  lanes_dir:
+    type: str
+    default: ""
+    label: Lanes directory
+    description: "The coding seat's ready checkouts (lane1, lane2 …). Each run claims one lane and a branch for the issue it is handed; empty keeps the single cwd above."
+  workspace_host:
+    type: str
+    default: ""
+    label: Workspace host
+    description: "The machine name Talvan shows beside a run's branch and worktree. Empty uses this machine's hostname."
+  thread_continue:
+    type: bool
+    default: false
+    label: Continue the thread
+    description: "Continue the same Hermes thread for a Talvan session (hermes chat --continue talvan-<session>), so a follow-up or send-back keeps its context."
   personal_agent:
     type: bool
     default: false

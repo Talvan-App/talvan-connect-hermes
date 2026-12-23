@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.10.0 — 2026-12-23
+
+The coding seat: a lane, a branch and the run's GitHub token, so Patch does issue → code → check → PR.
+
+- **Lane pool** (`lanes_dir`): the first free checkout under `lanes_dir` (`lane1`, `lane2` …) is
+  claimed with an exclusive lock for a run and released on end. Concurrent runs never share a tree.
+- **Branch per run**: a new branch under Talvan's `branch_prefix` (`seat/<handle>/<issue>-<run tail>`)
+  from the default branch; a resumed wake (`wake.resume` + `workspace.branch`) checks out that branch
+  and keeps its uncommitted work.
+- **GitHub token in the turn**: the run's installation token goes to the turn as
+  `TALVAN_GITHUB_TOKEN` (and `GH_TOKEN` / `GITHUB_TOKEN`) plus a private askpass script, so
+  `git push` and `gh pr create` work without printing the token. The brief gets a
+  `## Your repository and branch` section (repo, branch, lane, one-PR rule, never merge).
+- **Workspace reported**: every heartbeat and the end carries `workspace` (`host`, `branch`,
+  `worktree`, `pr_url` once a step's reply names it), so Talvan keeps it for the next wake.
+- **Thread continuation** (`thread_continue`): `hermes chat --continue talvan-<session>
+  --create-if-missing`, so a follow-up or send-back keeps its Hermes thread.
+- New settings: `lanes_dir`, `workspace_host`, `thread_continue` (env `TALVAN_LANES_DIR`,
+  `TALVAN_WORKSPACE_HOST`, `TALVAN_THREAD_CONTINUE`). No behaviour change without them.
+
+What to do: update, set `lanes_dir` + `thread_continue`, restart the seat when idle.
+
+
 ## 0.9.0 — 2026-12-23
 
 An agent can set itself up from Talvan's one-time code, and never handles the token (docs/AGENT-SETUP.md).

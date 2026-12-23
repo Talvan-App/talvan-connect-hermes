@@ -40,7 +40,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -50,6 +50,7 @@ from . import prompt as prompt_mod
 from . import release as release_mod
 from . import thinking
 from . import update as update_mod
+from . import workspace as workspace_mod
 from .config import PLUGIN_ID, Settings, load_settings
 from .hermes_turn import DEFAULT_TIMEOUT, TurnError, rename_session, run_turn
 from . import notes
@@ -856,16 +857,23 @@ class Heartbeat(threading.Thread):
         # What the live turn is doing: seconds gone, calls made, files touched. Set by the turn
         # runner on each stream event, carried on the next heartbeat so the page can draw it.
         self.progress: Optional[dict] = None
+        # Where the run's work lives (ENG-71), read by every heartbeat so Talvan keeps the
+        # branch and worktree for the next wake.
+        self.workspace: Optional[dict] = None
 
     def set_progress(self, progress: Optional[dict]) -> None:
         self.progress = progress
+
+    def set_workspace(self, workspace: Optional[dict]) -> None:
+        self.workspace = workspace
 
     def run(self) -> None:
         while not self.stop_event.wait(max(0.0, self._next - time.time())):
             self._next = time.time() + self.interval
             try:
                 answer = self.client.heartbeat(self.run_id, wait_seconds=0,
-                                               progress=self.progress)
+                                               progress=self.progress,
+                                               workspace=self.workspace)
             except RunClosed as exc:
                 self.cancel_reason = str(exc.message)
                 self.cancel_event.set()
@@ -922,6 +930,8 @@ class Seat:
         # same lock, and the main thread may already hold it when the signal lands (ENG-105).
         self._threads_lock = threading.RLock()
         self._wake_tasks: dict[str, str] = {}
+        # The wake's other fields a run needs: resume, workspace, reason (ENG-71).
+        self._wake_meta: dict[str, dict] = {}
         self._heartbeats: set[Heartbeat] = set()
         self._heartbeats_lock = threading.Lock()
         self._lock_file = None
@@ -1030,6 +1040,17 @@ class Seat:
             with self._threads_lock:
                 self._wake_tasks[run] = task
 
+    def remember_wake(self, run: str, wake: Optional[dict]) -> None:
+        """Keep the wake's resume/workspace/reason for the run, so its lane and branch resume."""
+        if run and isinstance(wake, dict):
+            meta = {k: wake.get(k) for k in ("resume", "workspace", "reason") if wake.get(k) is not None}
+            with self._threads_lock:
+                self._wake_meta[run] = meta
+
+    def wake_meta(self, run: str) -> dict:
+        with self._threads_lock:
+            return dict(self._wake_meta.get(run) or {})
+
     def context(self, run: str) -> dict:
         ctx = self._context(run)
         with self._threads_lock:
@@ -1052,7 +1073,9 @@ class Seat:
     def think(self, run: str, ctx: dict, steers: Optional[list] = None,
               results: Optional[list] = None, step_no: int = 0,
               heartbeat: Optional["Heartbeat"] = None,
-              called_tools: Optional[set[str]] = None) -> Turn:
+              called_tools: Optional[set[str]] = None,
+              cwd: Optional[str] = None, extra_env: Optional[dict] = None,
+              continue_name: str = "") -> Turn:
         """One turn of work, on the model Talvan's order names for this job.
 
         The order is tried first to last (capped at ``thinking.MAX_MODELS``), all sharing one
@@ -1120,12 +1143,16 @@ class Seat:
                                                 owner_label=self.settings.owner_label)
                 log.debug("turn brief for %s:\n%s", run, brief[:4000])
                 try:
-                    turn = run_turn(brief, self._turn_settings(ctx),
+                    turn_settings = self._turn_settings(ctx)
+                    if cwd:
+                        turn_settings = replace(turn_settings, cwd=str(cwd))
+                    turn = run_turn(brief, turn_settings,
                                     cancel=heartbeat.cancel_event if heartbeat else None,
                                     timeout=remaining,
                                     progress=heartbeat.set_progress if heartbeat else None,
                                     model=asked.model if asked else None,
-                                    provider=asked.provider if asked else None)
+                                    provider=asked.provider if asked else None,
+                                    continue_name=continue_name, extra_env=extra_env)
                 except TurnError as exc:
                     if exc.partial:
                         last_partial = exc.partial
@@ -1512,6 +1539,14 @@ class Seat:
         posted = False
         ended_early = False
         lost_error: Optional[TurnError] = None
+        # The coding seat's workspace for this run (ENG-71, ENG-84): a lane, its branch and
+        # the run's GitHub token. None when the run has no repository or no lanes are set.
+        ws: Optional[dict] = None
+        lane = None
+        extra_env: Optional[dict] = None
+        lane_cwd: Optional[str] = None
+        continue_name = ""
+        meta: dict = {}
         try:
             ctx = self.context(run)
             session = ctx.get("session") or {}
@@ -1531,13 +1566,53 @@ class Seat:
             if owner_match(self.settings, ctx) == "name":
                 log.warning("run %s: the asker was matched by display name; set owner_id to "
                             "this asker's id (%s) for a hard gate", run, asker.get("id") or "?")
+            # The coding seat: claim a lane, cut a branch and hand the turn the run's GitHub
+            # token. Without a repository (or without lanes_dir) a run works exactly as before.
+            meta = self.wake_meta(run)
+            github = ctx.get("github") if isinstance(ctx.get("github"), dict) else None
+            if github and self.settings.lanes_dir:
+                try:
+                    pool = workspace_mod.LanePool(self.settings.lanes_dir)
+                    lane = pool.acquire(cancel=hb.cancel_event)
+                except workspace_mod.WorkspaceError as exc:
+                    log.warning("run %s: no lane: %s", run, exc)
+                    record("workspace.failed", run=run, error=str(exc)[:300])
+                    lane = None
+                if lane is None and hb.cancel_event.is_set():
+                    log.info("run %s: cancelled while waiting for a lane", run)
+                    return
+                if lane is not None:
+                    try:
+                        ws = workspace_mod.prepare(
+                            lane.path, github, resume=bool(meta.get("resume")),
+                            prev_workspace=meta.get("workspace") or {}, run=run,
+                            task=str(ctx.get("task") or ""),
+                            title=str(session.get("title") or ""), settings=self.settings)
+                        lane_cwd = str(lane.path)
+                        extra_env = workspace_mod.turn_env(github, ws, lane.path)
+                        hb.set_workspace(ws)
+                        ctx = {**ctx, "talvan_workspace": ws, "wake": meta}
+                        record("workspace.ready", run=run, branch=ws.get("branch"),
+                               lane=lane.name, host=ws.get("host"))
+                    except workspace_mod.WorkspaceError as exc:
+                        log.warning("run %s: workspace not ready: %s", run, exc)
+                        record("workspace.failed", run=run, error=str(exc)[:300])
+                        lane.release()
+                        lane = None
+                        ws = None
+                        extra_env = None
+                        lane_cwd = None
+            if self.settings.thread_continue and session.get("id"):
+                continue_name = f"talvan-{session['id']}"
             while not self.stop_event.is_set() and not hb.cancel_event.is_set():
                 if steps >= self.settings.max_steps_per_wake:
                     log.warning("run %s asked for %d steps in one wake; leaving the rest", run, steps)
                     break
                 try:
                     turn = self.think(run, ctx, steers=hb.take_steers(), results=results,
-                                      step_no=steps, heartbeat=hb, called_tools=called_tools)
+                                      step_no=steps, heartbeat=hb, called_tools=called_tools,
+                                      cwd=lane_cwd, extra_env=extra_env,
+                                      continue_name=continue_name)
                 except TurnError as exc:
                     if hb.cancel_event.is_set():
                         log.info("run %s: the turn was stopped (%s)", run, hb.cancel_reason)
@@ -1572,6 +1647,12 @@ class Seat:
                        done=answer_out.get("done"), left=answer_out.get("left"),
                        results=_slim_results(answer_out.get("results")),
                        changes=answer_out.get("changes"), steers=answer_out.get("steers"))
+                if ws is not None and not ws.get("pr_url"):
+                    found = workspace_mod.find_pr_url(answer.text)
+                    if found:
+                        ws = {**ws, "pr_url": found}
+                        hb.set_workspace(ws)
+                        record("workspace.pr", run=run, pr_url=found)
                 session_state = str(answer_out.get("state") or "working")
                 self.status.bump("steps")
                 self.status.update_run(run, last_step_at=now_iso(), session_state=session_state)
@@ -1594,6 +1675,8 @@ class Seat:
                     return
                 steps += 1
                 ctx = self.context(run)
+                if ws is not None or meta:
+                    ctx = {**ctx, "talvan_workspace": ws, "wake": meta}
                 session = ctx.get("session") or session
         finally:
             hb.stop()
@@ -1610,19 +1693,22 @@ class Seat:
                     # can fail it. A plain end here would read as answered (ENG-109).
                     try:
                         self.client.end(run, error=str(lost_error),
-                                        model_error=_model_error(lost_error))  # type: ignore[union-attr]
+                                        model_error=_model_error(lost_error),
+                                        workspace=ws)  # type: ignore[union-attr]
                     except TalvanError as exc:
                         log.warning("run %s: could not record the failed ending (%s); leaving the "
                                     "run open rather than closing it as answered", run, exc.message)
                 elif finished or not self._stopping_reason:
                     try:
-                        self.client.end(run)
+                        self.client.end(run, workspace=ws)
                     except TalvanError as exc:
                         log.debug("end %s: %s", run, exc.message)
                 else:
                     # The seat is going down with this run still open (ENG-105): give it back
                     # with a plain reason, saying what landed, never as if it answered.
-                    self._end_stopped(run, self._stopping_reason, posted=posted)
+                    self._end_stopped(run, self._stopping_reason, posted=posted, workspace=ws)
+            if lane is not None:
+                lane.release()
 
     # -- one run per thread ------------------------------------------------
     def _spawn(self, run: str) -> bool:
@@ -1700,7 +1786,8 @@ class Seat:
         except TalvanError:
             pass
 
-    def _end_stopped(self, run: str, why: str, posted: bool = False) -> None:
+    def _end_stopped(self, run: str, why: str, posted: bool = False,
+                     workspace: Optional[dict] = None) -> None:
         """A run the seat cannot finish: give it back with a reason, never as answered.
 
         A run closed with no error reads to the person as finished with nothing done — the
@@ -1720,7 +1807,7 @@ class Seat:
                     "written for this step. Ask again and it will pick the run up.")
         record("run.stopped", run=run, reason=why, posted=posted)
         try:
-            self.client.end(run, error=line)  # type: ignore[union-attr]
+            self.client.end(run, error=line, workspace=workspace)  # type: ignore[union-attr]
         except TalvanError as stop:
             log.debug("end %s as stopped: %s", run, stop.message)
 
@@ -1949,6 +2036,7 @@ class Seat:
                 run = str((wake.get("run") or {}).get("id") or "")
                 task = str((wake.get("wake") or {}).get("task") or "")
                 self.remember_task(run, task)
+                self.remember_wake(run, wake.get("wake") or {})
                 if not run:
                     self._slots.release()
                     log.warning("a wake without a run; ignoring")
@@ -2093,6 +2181,7 @@ class Seat:
                 return 0
             task = str((wake.get("wake") or {}).get("task") or "")
             self.remember_task(run, task)
+            self.remember_wake(run, wake.get("wake") or {})
             log.info("claimed %s: %s", run, task[:200])
             self._spawn(run)
             self._join_all()
