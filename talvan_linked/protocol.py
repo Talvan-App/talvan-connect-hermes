@@ -147,10 +147,11 @@ class Client:
                  timeout: Optional[float] = None) -> tuple[int, Optional[Any]]:
         data = None
         headers = {
-            "authorization": f"Bearer {self.token}",
             "accept": "application/json",
             "user-agent": "hermes-talvan-linked-seat/0.1",
         }
+        if self.token:
+            headers["authorization"] = f"Bearer {self.token}"
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["content-type"] = "application/json"
@@ -180,6 +181,15 @@ class Client:
         return self._request("POST", path, body if body is not None else {}, timeout)
 
     # -- routes -----------------------------------------------------------
+    def pair(self, code: str) -> dict:
+        """Trade a one-time code from Talvan for the seat's runtime token.
+
+        No token yet: the code is the only credential. ``POST /v1/ai-agent-runtime/pair`` answers
+        the token once and the agent it names, so the connector never asks a person to copy one.
+        """
+        _, data = self._post("/v1/ai-agent-runtime/pair", {"code": code}, timeout=20)
+        return data or {}
+
     def me(self) -> dict:
         _, data = self._get("/v1/ai-agent-runtime", timeout=15)
         return data or {}

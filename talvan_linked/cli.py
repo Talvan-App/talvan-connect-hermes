@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import io
 import json
 import subprocess
 import sys
@@ -13,14 +14,14 @@ from . import boot, guide, secrets, supervisor
 from .config import load_settings
 from .protocol import Client, Refused, TalvanError
 
-COMMANDS = ("setup", "status", "doctor", "start", "stop", "restart", "run", "token",
+COMMANDS = ("connect", "setup", "status", "doctor", "start", "stop", "restart", "run", "token",
             "install-boot", "uninstall-boot", "boot", "logs", "runs", "receipt", "issue",
             "issues", "pending", "events", "ask", "drafts")
 
 
 def setup(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("command", nargs="?", default="status", choices=COMMANDS,
-                        help="setup · status (default) · doctor · start · stop · restart · run · token · "
+                        help="connect · setup · status (default) · doctor · start · stop · restart · run · token · "
                              "install-boot · uninstall-boot · boot · logs · runs · receipt · issue · "
                              "issues · pending · events · ask · drafts")
     parser.add_argument("--once", action="store_true", help="run: claim at most one wake, then exit")
@@ -53,6 +54,8 @@ def setup(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cursor", default="", help="issues/issue: next_cursor from the page before")
     parser.add_argument("--token-stdin", action="store_true",
                         help="setup: read the tvr_ token from stdin instead of asking")
+    parser.add_argument("--code", default="",
+                        help="connect: the one-time code Talvan shows for this agent (ten minutes, one use)")
     parser.add_argument("--owner-id", default="", help="setup: the Talvan user id that owns this seat")
     parser.add_argument("--mode", choices=("draft", "refuse"), default="",
                         help="setup: how other people's messages are handled")
@@ -66,6 +69,8 @@ def setup(parser: argparse.ArgumentParser) -> None:
 def handle(args: argparse.Namespace) -> int:
     command = getattr(args, "command", "status") or "status"
     try:
+        if command == "connect":
+            return _connect(args)
         if command == "setup":
             return _setup(args)
         if command == "status":
@@ -219,6 +224,47 @@ def _set_setting(key: str, value: str) -> None:
         detail = (done.stderr or done.stdout or "").strip().splitlines()[-1:] or ["unknown error"]
         raise RuntimeError(f"could not save {key}: {detail[0]}\n"
                            f"  set it by hand: hermes config set {path} {value}")
+
+
+def _connect(args: argparse.Namespace) -> int:
+    """Trade the one-time code Talvan shows for the runtime token, then set the seat up.
+
+    One command an agent can run from a manual: no token is copied, no file is touched until
+    Talvan accepts the code, and the rest is the same guided setup as `hermes talvan setup`.
+    """
+    code = str(getattr(args, "code", "") or "").strip()
+    if not code and not sys.stdin.isatty():
+        code = sys.stdin.readline().strip()
+    if not code and sys.stdin.isatty():
+        code = getpass.getpass("   Paste the code Talvan shows (input hidden): ").strip()
+    if not code:
+        print("A code from Talvan is needed: Agents → the agent → Where it runs → "
+              "Run it on your machine.", file=sys.stderr)
+        return 2
+    settings = load_settings()
+    api_base = (getattr(args, "api_base", "") or "").strip() or settings.api_base
+    try:
+        got = Client(api_base, "").pair(code)
+    except TalvanError as exc:
+        print(f"Talvan said: {exc.message}", file=sys.stderr)
+        print("Ask for a new code in Talvan: Agents → the agent → Where it runs → "
+              "Run it on your machine.", file=sys.stderr)
+        return 2
+    token = str(got.get("token") or "").strip()
+    agent = got.get("agent") or {}
+    if not token:
+        print("Talvan did not answer with a token for that code.", file=sys.stderr)
+        return 2
+    print(f"   ✓ Code accepted — {agent.get('name') or 'the agent'} "
+          f"(@{agent.get('handle') or '?'})\n")
+    saved_stdin = sys.stdin
+    sys.stdin = io.StringIO(token + "\n")
+    try:
+        args.token_stdin = True
+        args.yes = True
+        return _setup(args)
+    finally:
+        sys.stdin = saved_stdin
 
 
 def _setup(args) -> int:

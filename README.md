@@ -51,6 +51,7 @@ Then open Talvan and message the agent. Nothing needs a config file.
 | command | what it tells you |
 | --- | --- |
 | `hermes talvan` | is it running, who can ask it things, and what needs you |
+| `hermes talvan connect --code <code>` | trade the one-time code Talvan shows for the token, then set the seat up |
 | `hermes talvan setup` | first run, or change the token, owner or handling of other people |
 | `hermes talvan drafts` | replies the seat held for you |
 | `hermes talvan pending` | asks from other people that did not run |

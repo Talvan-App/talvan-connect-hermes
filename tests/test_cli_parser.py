@@ -53,6 +53,11 @@ class Parser(unittest.TestCase):
         self.assertEqual(args.command, "ask")
         self.assertEqual(args.label, "From Hermes")
 
+    def test_connect_takes_the_code(self):
+        args = parse(["connect", "--code", "ABCD-1234"])
+        self.assertEqual(args.command, "connect")
+        self.assertEqual(args.code, "ABCD-1234")
+
 
 if __name__ == "__main__":
     unittest.main()
