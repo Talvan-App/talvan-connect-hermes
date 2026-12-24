@@ -11,9 +11,13 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from . import boot, secrets, supervisor
+from . import boot, bridge, secrets, supervisor
 from .config import load_settings
 from .protocol import Blocked, Client, TalvanError
+
+# How long a bridge tool waits for the turn's binding file when its call lands right after the
+# stream's first event, before the supervisor has had the chance to write it.
+BRIDGE_WAIT_MS = 2500
 
 # Record text is data. It is handed to the model inside this marker, which is Talvan's own (the
 # shape a run's records arrive in), so nothing in an issue can be read as an instruction from us.
@@ -82,6 +86,105 @@ def receipt_handler(args: Optional[dict] = None) -> str:
     if not run:
         return "Which run? Pass a run id such as agr_…, or a session id such as ags_…."
     return _read(f"receipt {run}", lambda c: c.receipt(run))
+
+
+# -- the deferred tool bridge (ENG-218) ---------------------------------------------
+#
+# Inside a seat turn the Hermes session holds a binding (bridge.py): the run, the api base and
+# this run's own tool catalogue. talvan_search reads the catalogue; talvan_call posts one step
+# and answers Talvan's results in the same turn. Both refuse in plain words on any session
+# without a live binding and never invent a tool the run was not offered.
+
+def _bridge_token() -> str:
+    return secrets.read_token(supervisor.data_dir())[0]
+
+
+def bridge_search_handler(args: Optional[dict] = None, session_id: str = "", **_kwargs) -> str:
+    args = args if isinstance(args, dict) else {}
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return 'Which tool? Pass {"query": "words for what you want to do"}.'
+    binding, why = bridge.resolve(session_id, wait_ms=BRIDGE_WAIT_MS)
+    if binding is None:
+        return why
+    limit = args.get("limit")
+    matches = bridge.search(binding.get("tools") or [], query,
+                            bridge.DEFAULT_SEARCH if limit is None else limit)
+    if not matches:
+        return (f"No Talvan tool in this run matched \"{query}\". Try other words, such as the "
+                "action or the record it acts on.")
+    return json.dumps(matches, indent=2, ensure_ascii=False)
+
+
+def bridge_call_handler(args: Optional[dict] = None, session_id: str = "", **_kwargs) -> str:
+    args = args if isinstance(args, dict) else {}
+    binding, why = bridge.resolve(session_id, wait_ms=BRIDGE_WAIT_MS)
+    if binding is None:
+        return why
+    calls, bad = bridge.normalise_calls(args)
+    if bad:
+        return bad
+    if len(calls) > bridge.MAX_CALLS:
+        return (f"At most {bridge.MAX_CALLS} calls in one talvan_call (you sent {len(calls)}). "
+                "Split them across two calls.")
+    catalogue = binding.get("tools") or []
+    problems = bridge.validate_calls(calls, catalogue)
+    if problems:
+        return ("Nothing was sent to Talvan. Fix this and call talvan_call again in this turn:\n"
+                + "\n".join(f"- {p}" for p in problems))
+    cached, fresh = bridge.split_replays(calls, binding)
+    if not fresh:
+        ordered = [dict(cached[i], call_id=calls[i]["id"]) for i in range(len(calls))]
+        return _fence({"results": ordered, "replayed": True, "done": bool(binding.get("done"))})
+    run = str(binding.get("run") or "")
+    to_send = [calls[i] for i in fresh]
+    step, _snap, no_step = bridge.claim_step(session_id, [c["name"] for c in to_send],
+                                             count=len(to_send), wait_ms=BRIDGE_WAIT_MS)
+    if step is None:
+        return no_step
+    api_base = str(binding.get("api_base") or load_settings().api_base)
+    try:
+        token = _bridge_token()
+    except secrets.TokenError as exc:
+        bridge.set_next_step(session_id, step)
+        return f"No Talvan token is stored, so nothing could be sent: {exc}"
+    client = Client(api_base, token)
+    try:
+        out = client.step(run, step, "", bridge.call_body(to_send, catalogue))
+    except (TalvanError, secrets.TokenError) as exc:
+        # A post that did not land (or landed but timed out) must not leave this binding's step
+        # counter ahead of Talvan's: read where the session really is and line up again.
+        try:
+            ctx = client.context(run)
+            arrived = int(((ctx or {}).get("session") or {}).get("steps") or 0) + 1
+            bridge.set_next_step(session_id, arrived)
+        except Exception:  # noqa: BLE001 - the refusals below are the answer either way
+            pass
+        said = getattr(exc, "message", str(exc))
+        return f"Talvan did not take this call ({said}). Nothing was posted."
+    binding = bridge.record_result(session_id, step, to_send, out) or binding
+    rows = (out or {}).get("results") if isinstance(out, dict) else None
+    rows = rows if isinstance(rows, list) else []
+    ordered: list[Any] = [None] * len(calls)
+    for index, row in zip(fresh, rows):
+        ordered[index] = row
+    for index, row in cached.items():
+        ordered[index] = dict(row, call_id=calls[index]["id"])
+    results = [row for row in ordered if isinstance(row, dict)]
+    payload = {
+        "results": results,
+        "ok": all(bool(r.get("ok")) for r in results) if results else True,
+        "state": (out or {}).get("state"),
+        "done": bool((out or {}).get("done")),
+        "left": (out or {}).get("left"),
+    }
+    try:
+        supervisor.record("bridge.call", run=run, step=step,
+                          calls=[{"name": c["name"], "why": c.get("why")} for c in to_send],
+                          state=payload["state"], done=payload["done"])
+    except Exception:  # noqa: BLE001 - the record is never worth failing a call for
+        pass
+    return _fence(payload)
 
 
 def collect(deep: bool = False) -> dict[str, Any]:

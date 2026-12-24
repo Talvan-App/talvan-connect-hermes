@@ -373,6 +373,7 @@ Secrets go to the profile's `.env`, never `config.yaml`.
 | `lanes_dir` | empty | the coding seat's ready checkouts (`lane1`, `lane2` …): each run claims one lane and a branch when Talvan sends a repository; empty keeps `cwd` |
 | `workspace_host` | empty | the machine name Talvan shows beside a run's branch; empty uses this machine's hostname |
 | `thread_continue` | false | continue the same Hermes thread for a Talvan session (`hermes chat --continue talvan-<session>`) |
+| `tool_bridge` | true | Talvan's tools become two Hermes tools (`talvan_search`, `talvan_call`) and the wake stops pasting the tool catalogue; each call returns Talvan's result in the same turn. Off restores the pasted catalogue and the fenced `talvan` block |
 | `personal_agent` | false | only the owner's asks run |
 | `owner_id` | empty | the hard gate; the `asker.id` of the owner |
 | `owner_names` | empty | weaker fallback while `owner_id` is unknown |
@@ -389,7 +390,7 @@ Environment overrides: `TALVAN_API_BASE`, `TALVAN_WAIT_SECONDS`,
 `TALVAN_TURN_FIRST_EVENT`, `TALVAN_MAX_STEPS`, `TALVAN_STOP_GRACE`,
 `TALVAN_UPDATE_CHECK_SECONDS`, `TALVAN_CONCURRENCY`, `TALVAN_TURN_MODEL`,
 `TALVAN_TURN_PROVIDER`, `TALVAN_TURN_TOOLSETS`, `TALVAN_TURN_CWD`,
-`TALVAN_LANES_DIR`, `TALVAN_WORKSPACE_HOST`, `TALVAN_THREAD_CONTINUE`,
+`TALVAN_LANES_DIR`, `TALVAN_WORKSPACE_HOST`, `TALVAN_THREAD_CONTINUE`, `TALVAN_TOOL_BRIDGE`,
 `TALVAN_PERSONAL_AGENT`, `TALVAN_OWNER_ID`, `TALVAN_OWNER_NAMES`,
 `TALVAN_OWNER_DISPLAY_NAME`, `TALVAN_LABELS_DB`, `TALVAN_RELEASE_MODE`,
 `TALVAN_DRAFT_FOR`, `TALVAN_GUEST_TOOLSETS`, `TALVAN_GRANTS_PATH`,

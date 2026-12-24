@@ -51,6 +51,7 @@ from . import release as release_mod
 from . import thinking
 from . import update as update_mod
 from . import workspace as workspace_mod
+from . import bridge as bridge_mod
 from .config import PLUGIN_ID, Settings, load_settings
 from .hermes_turn import DEFAULT_TIMEOUT, TurnError, rename_session, run_turn
 from . import notes
@@ -85,6 +86,12 @@ class Turn:
 
     answer: prompt_mod.Answer
     report: thinking.StepReport = field(default_factory=thinking.StepReport)
+    # Talvan tool calls the turn made through the deferred bridge (ENG-218), the next free step
+    # number after them, and whether a bridged call already closed the run.
+    called: list = field(default_factory=list)
+    next_step: int = 0
+    bridge_done: bool = False
+    replays: dict = field(default_factory=dict)
 
     @property
     def text(self) -> str:
@@ -649,6 +656,11 @@ class Status:
         with self._lock:
             return any(entry.get("id") == thread for entry in self.data.get("dead") or [])
 
+    def attached_id(self) -> str:
+        """The Hermes thread the last turn ran on (empty when none), for the warm-continue check."""
+        with self._lock:
+            return str(self.data.get("attached") or "")
+
     def mark_dead(self, thread: str, *, run: str = "", reason: str = "stalled",
                   minutes: int = 0, model: str = "", detail: str = "") -> dict:
         """Record a thread that stopped making progress, and stop being attached to it.
@@ -1075,7 +1087,8 @@ class Seat:
               heartbeat: Optional["Heartbeat"] = None,
               called_tools: Optional[set[str]] = None,
               cwd: Optional[str] = None, extra_env: Optional[dict] = None,
-              continue_name: str = "") -> Turn:
+              continue_name: str = "", next_step: int = 0, warm: bool = False,
+              replays: Optional[dict] = None) -> Turn:
         """One turn of work, on the model Talvan's order names for this job.
 
         The order is tried first to last (capped at ``thinking.MAX_MODELS``), all sharing one
@@ -1098,6 +1111,14 @@ class Seat:
         last_error: Optional[TurnError] = None
         last_partial = ""
         candidates: list[Optional[thinking.Model]] = list(order) if order else [None]
+        # The deferred tool bridge (ENG-218): the turn's binding, and what the handlers did with
+        # it (steps consumed, tools called, idempotency replays, whether the run already ended).
+        bridge_on = bool(getattr(self.settings, "tool_bridge", False))
+        seed_step = int(next_step or 0) or (int((ctx.get("session") or {}).get("steps") or 0) + 1)
+        step_cursor = seed_step
+        turn_called: list[str] = []
+        turn_done = False
+        turn_replays: dict = dict(replays or {})
 
         def _stop_error(exc: TurnError, asked_model: Optional[thinking.Model], *,
                         ran_model: bool) -> TurnError:
@@ -1140,8 +1161,20 @@ class Seat:
                     raise _stop_error(exc, asked, ran_model=False)
                 brief = prompt_mod.build_prompt(ctx, steers=steers, nudge=nudge, results=results,
                                                 pending=pending,
-                                                owner_label=self.settings.owner_label)
+                                                owner_label=self.settings.owner_label,
+                                                bridge=bridge_on, warm=warm)
                 log.debug("turn brief for %s:\n%s", run, brief[:4000])
+                binding = (bridge_mod.TurnBinding(
+                    run=run, session=str((ctx.get("session") or {}).get("id") or ""),
+                    api_base=self.settings.api_base, tools=ctx.get("tools") or [],
+                    next_step=step_cursor, token_source=self._token_source or "",
+                    replays=turn_replays,
+                ) if bridge_on else None)
+
+                def _open_binding(session_id: str, _b=binding) -> None:
+                    if _b is not None:
+                        _b.open(session_id)
+
                 try:
                     turn_settings = self._turn_settings(ctx)
                     if cwd:
@@ -1152,8 +1185,16 @@ class Seat:
                                     progress=heartbeat.set_progress if heartbeat else None,
                                     model=asked.model if asked else None,
                                     provider=asked.provider if asked else None,
-                                    continue_name=continue_name, extra_env=extra_env)
+                                    continue_name=continue_name, extra_env=extra_env,
+                                    on_session=_open_binding)
                 except TurnError as exc:
+                    if binding is not None:
+                        binding.close()
+                        step_cursor = max(step_cursor, binding.next_step)
+                        turn_called = list(dict.fromkeys([*turn_called, *binding.called]))
+                        turn_done = turn_done or bool(binding.done)
+                        if binding.replays:
+                            turn_replays.update(binding.replays)
                     if exc.partial:
                         last_partial = exc.partial
                     if exc.kind == "stalled":
@@ -1187,6 +1228,13 @@ class Seat:
                            error=str(exc)[:300])
                     last_error = exc
                     break
+                if binding is not None:
+                    binding.close()
+                    step_cursor = max(step_cursor, binding.next_step)
+                    turn_called = list(dict.fromkeys([*turn_called, *binding.called]))
+                    turn_done = turn_done or bool(binding.done)
+                    if binding.replays:
+                        turn_replays.update(binding.replays)
                 self.status.bump("turns")
                 log.info("turn for %s: %d chars, %d ms, session %s%s", run, len(turn.text),
                          turn.duration_ms, turn.session_id or "?",
@@ -1229,13 +1277,15 @@ class Seat:
                            first=problems[0][:300])
                     nudge = prompt_mod.preflight_nudge(turn.text, problems)
                     continue
-                if answer.text.strip() or answer.calls:
+                if answer.text.strip() or answer.calls or turn_done:
                     # A turn with no Talvan block while the brief (review job or brief file) still
                     # expected Talvan calls is a lost turn, never a finished answer (ENG-109). The
                     # block is what counts, not how many shell or file tools the turn used before
                     # it lost the model: half a brief is not an answer either way.
-                    if not answer.calls:
-                        missing = prompt_mod.expected_calls(ctx, called_tools)
+                    if not answer.calls and not turn_done:
+                        made = set(called_tools or ())
+                        made.update(turn_called)
+                        missing = prompt_mod.expected_calls(ctx, made)
                         if missing:
                             exc = TurnError(
                                 "the turn made no Talvan calls, so the rest of the brief did not run",
@@ -1269,7 +1319,9 @@ class Seat:
                     return Turn(answer, thinking.report(
                         ctx=ctx, ledger=turn.usage, asked=asked,
                         latency_ms=turn.duration_ms, switches=switches,
-                        prior_usage=prior or None))
+                        prior_usage=prior or None),
+                        called=turn_called, next_step=step_cursor, bridge_done=turn_done,
+                        replays=turn_replays)
                 # A turn that ends with an empty message posts an empty step, and Talvan shows the
                 # person "The model gave no answer" with the run failed: the seat looks broken and
                 # nobody learns why. The commonest cause is a restart that killed the turn in flight
@@ -1312,7 +1364,9 @@ class Seat:
         return Turn(prompt_mod.Answer(
             text=(EMPTY_ANSWER_TEXT if problem == "empty" else UNREADABLE_BLOCK_TEXT), calls=[]),
             thinking.report(ctx=ctx, ledger={}, asked=None, switches=switches,
-                            to_name="" if switches else None, prior_usage=attempts or None))
+                            to_name="" if switches else None, prior_usage=attempts or None),
+            called=turn_called, next_step=step_cursor, bridge_done=turn_done,
+            replays=turn_replays)
 
     def _thread_stalled(self, run: str, exc: TurnError, asked: Optional[thinking.Model],
                         step_no: int) -> dict:
@@ -1623,20 +1677,33 @@ class Seat:
                         lane_cwd = None
             if self.settings.thread_continue and session.get("id"):
                 continue_name = f"talvan-{session['id']}"
+            next_step = int(session.get("steps") or 0) + 1
+            replays: dict = {}
             while not self.stop_event.is_set() and not hb.cancel_event.is_set():
                 if steps >= self.settings.max_steps_per_wake:
                     log.warning("run %s asked for %d steps in one wake; leaving the rest", run, steps)
                     break
+                # A continued Hermes thread already holds the transcript and last results, so the
+                # brief stops pasting them; a dead or fresh thread still gets them (ENG-218).
+                warm = (bool(continue_name) and int(session.get("steps") or 0) > 0
+                        and not self.status.is_dead(self.status.attached_id()))
                 try:
                     turn = self.think(run, ctx, steers=hb.take_steers(), results=results,
                                       step_no=steps, heartbeat=hb, called_tools=called_tools,
                                       cwd=lane_cwd, extra_env=extra_env,
-                                      continue_name=continue_name)
+                                      continue_name=continue_name, next_step=next_step,
+                                      warm=warm, replays=replays)
                 except TurnError as exc:
                     if hb.cancel_event.is_set():
                         log.info("run %s: the turn was stopped (%s)", run, hb.cancel_reason)
                         return
                     log.error("run %s: %s", run, exc)
+                    # Bridged calls made before the failure already moved Talvan's step count.
+                    try:
+                        live = self.context(run)
+                        session = {**(live.get("session") or session)}
+                    except TalvanError:
+                        pass
                     ended_early = self._fail_turn(run, exc, session,
                                                   report=getattr(exc, "report", None), ctx=ctx)
                     # If the failed ending did not land, the run is retried with the same reason
@@ -1645,7 +1712,14 @@ class Seat:
                     session_state = "failed"
                     return
                 answer = turn.answer
-                step_no = int(session.get("steps") or 0) + 1
+                next_step = turn.next_step or next_step
+                called_tools.update(turn.called)
+                replays = dict(turn.replays or replays)
+                if turn.bridge_done:
+                    log.info("run %s done inside a bridged call", run)
+                    finished = True
+                    return
+                step_no = next_step
                 answer = self.gate_release(run, ctx, session, answer, step_no)
                 log.info("posting step %d for %s (%d call(s))", step_no, run, len(answer.calls))
                 answer_out = self.client.step(run, step_no, answer.text, answer.calls,
@@ -1653,6 +1727,7 @@ class Seat:
                                               route=turn.report.route or None,
                                               note=turn.report.note or None)
                 posted = True
+                next_step = step_no + 1
                 for call in answer.calls:
                     name = str(call.get("name") or "").strip()
                     if name:
@@ -1697,6 +1772,7 @@ class Seat:
                 if ws is not None or meta:
                     ctx = {**ctx, "talvan_workspace": ws, "wake": meta}
                 session = ctx.get("session") or session
+                next_step = max(next_step, int(session.get("steps") or 0) + 1)
         finally:
             hb.stop()
             self._unregister_heartbeat(hb)

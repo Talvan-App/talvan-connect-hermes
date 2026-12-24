@@ -146,6 +146,71 @@ def register(ctx):  # noqa: D401 - Hermes plugin API
         description="Read a finished Talvan run back",
         emoji="🧾",
     )
+    # The deferred tool bridge (ENG-218): the wake no longer pastes Talvan's tool catalogue.
+    # talvan_search loads a tool's schema from this run's own catalogue; talvan_call posts one
+    # step and returns Talvan's results in the same turn, so a refusal is fixed in the turn.
+    ctx.register_tool(
+        name="talvan_search",
+        toolset="talvan",
+        schema={
+            "name": "talvan_search",
+            "description": (
+                "Find a Talvan tool this run may use, with its description and input schema. "
+                "The brief no longer lists the run's tools; search for the one you need, then "
+                "run it with talvan_call. Only tools Talvan offered this run are returned."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Words for the tool, e.g. 'comment issue' or 'read issue'."},
+                    "limit": {"type": "integer", "description": "How many matches (default 5, up to 25)."},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+        handler=tool.bridge_search_handler,
+        description="Search Talvan's tools for this run",
+        emoji="🔍",
+    )
+    ctx.register_tool(
+        name="talvan_call",
+        toolset="talvan",
+        schema={
+            "name": "talvan_call",
+            "description": (
+                "Run one of this run's Talvan tools now and get its result in this same turn. "
+                "Pass name, input and why for one call, or a calls list of up to 12. Find the "
+                "tool and its schema with talvan_search first. Every write needs a one-line "
+                "why (at most 200 characters)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The Talvan tool's name, as talvan_search returns it."},
+                    "input": {"type": "object", "description": "The tool's arguments, matching its input schema."},
+                    "why": {"type": "string", "description": "One line, at most 200 characters: why this change. Required on a write."},
+                    "calls": {
+                        "type": "array",
+                        "description": "Several calls in one step (at most 12); each {name, input, why}.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "input": {"type": "object"},
+                                "why": {"type": "string"},
+                            },
+                            "required": ["name"],
+                        },
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        handler=tool.bridge_call_handler,
+        description="Call one of Talvan's tools now",
+        emoji="📞",
+    )
 
 
 __all__ = ["register", "PLUGIN_ID"]

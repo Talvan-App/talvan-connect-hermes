@@ -45,6 +45,10 @@ DEFAULTS: dict[str, Any] = {
     "workspace_host": "",
     # Continue the same Hermes thread for a Talvan session (hermes chat --continue <name>).
     "thread_continue": False,
+    # Deferred tool bridge (ENG-218): the wake stops pasting Talvan's tool catalogue; the turn
+    # reaches tools with talvan_search and talvan_call, which return Talvan's results in the
+    # same turn. Off restores the pasted catalogue and the fenced ```talvan block.
+    "tool_bridge": True,
     # Whose agent this is. A personal seat holds the owner's files, memory and shell, so a wake
     # asked by anyone else is refused and recorded for the owner instead of being run.
     "personal_agent": False,
@@ -98,6 +102,7 @@ ENV_OVERRIDES = {
     "lanes_dir": "TALVAN_LANES_DIR",
     "workspace_host": "TALVAN_WORKSPACE_HOST",
     "thread_continue": "TALVAN_THREAD_CONTINUE",
+    "tool_bridge": "TALVAN_TOOL_BRIDGE",
     "personal_agent": "TALVAN_PERSONAL_AGENT",
     "owner_id": "TALVAN_OWNER_ID",
     "owner_names": "TALVAN_OWNER_NAMES",
@@ -113,7 +118,7 @@ ENV_OVERRIDES = {
 _INT_KEYS = ("wait_seconds", "heartbeat_seconds", "turn_timeout_seconds",
              "turn_idle_seconds", "turn_first_event_seconds", "max_steps_per_wake",
              "stop_grace_seconds", "update_check_seconds")
-_BOOL_KEYS = ("personal_agent", "thread_continue")
+_BOOL_KEYS = ("personal_agent", "thread_continue", "tool_bridge")
 
 
 def _as_bool(value: Any) -> bool:
@@ -141,6 +146,7 @@ class Settings:
     lanes_dir: str = ""
     workspace_host: str = ""
     thread_continue: bool = False
+    tool_bridge: bool = True
     personal_agent: bool = False
     owner_id: str = ""
     owner_names: str = ""
@@ -176,6 +182,7 @@ class Settings:
         self.lanes_dir = str(self.lanes_dir or "").strip()
         self.workspace_host = str(self.workspace_host or "").strip()
         self.thread_continue = _as_bool(self.thread_continue)
+        self.tool_bridge = _as_bool(self.tool_bridge)
         self.personal_agent = _as_bool(self.personal_agent)
         self.owner_id = str(self.owner_id or "").strip()
         self.owner_names = ", ".join(

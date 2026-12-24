@@ -53,6 +53,42 @@ def _tools(ctx: dict) -> str:
     return json.dumps(slim, indent=2, ensure_ascii=False) if slim else "[]"
 
 
+def _bridge_tools(ctx: dict) -> str:
+    """What a wake says when the deferred bridge is live (ENG-218): no catalogue, two tool names.
+
+    The old section pasted all 45 schemas (~70 KB of a 91 KB wake) and the model used 14 of them.
+    Now it searches for the one it needs and calls it; Talvan's tools return their result in the
+    same turn, like any other tool in the loop.
+    """
+    count = len([t for t in (ctx.get("tools") or []) if isinstance(t, dict)])
+    return (
+        "## Talvan's tools — search, then call\n"
+        f"The {count} tools this run can use are not pasted here. Reach them with your own tools "
+        "inside this turn:\n"
+        "- `talvan_search` {\"query\": \"words for what you need\"} returns matching tools with "
+        "their input schema.\n"
+        "- `talvan_call` {\"name\": \"...\", \"input\": {...}, \"why\": \"one line\"} runs one "
+        "on Talvan and returns its result in this same turn. Pass up to 12 in a \"calls\" list "
+        "to run a batch in one step.\n"
+        "Every write takes a one-line `why` (at most 200 characters). A refusal comes back in "
+        "the result: fix it and call again in this turn. Do not write a talvan fenced block; "
+        "talvan_call is how Talvan acts."
+    )
+
+
+_BRIDGE_HOW = (
+    "## How to answer\n"
+    "1. Do the work with your own tools first. Read what you need; check your claims.\n"
+    "2. Use `talvan_search` and `talvan_call` when the work needs Talvan to act or read its "
+    "records. Their results come back to you at once, so a refusal is fixed and sent again in "
+    "this turn.\n"
+    "3. Write the answer the person should see. Honest: never claim a change you only proposed. "
+    + notes.RULE + " If Talvan refuses a note, fix it and call again in this turn.\n"
+    "4. Your final message is your answer to the person. If no Talvan action is needed, just "
+    "answer; a turn with no Talvan action ends the session, and that is the normal way to finish."
+)
+
+
 def _budget(ctx: dict) -> str:
     budget = ctx.get("budget") or {}
     left = budget.get("left")
@@ -132,8 +168,14 @@ def _refused_note(results: Optional[list]) -> str:
 
 def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
                  results: Optional[list] = None, pending: Optional[list] = None,
-                 owner_label: str = "the owner") -> str:
-    """One brief for one Hermes turn. Everything comes from GET /runs/{run}."""
+                 owner_label: str = "the owner", bridge: bool = False,
+                 warm: bool = False) -> str:
+    """One brief for one Hermes turn. Everything comes from GET /runs/{run}.
+
+    ``bridge`` swaps the pasted tool catalogue for the two deferred bridge tools (ENG-218).
+    ``warm`` means the Hermes thread is being continued and already holds the earlier transcript
+    and results, so they are not pasted a second time.
+    """
     agent = ctx.get("agent") or {}
     session = ctx.get("session") or {}
     asker = ctx.get("asker") or {}
@@ -174,12 +216,18 @@ def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
         parts.append(f"## Your seat's brief\n{ctx['context']}")
     if ctx.get("system"):
         parts.append(f"## How this seat is meant to behave\n{ctx['system']}")
-    parts.append("## What has happened so far\n" + (ctx.get("transcript") or "(nothing yet)"))
-    if results:
-        parts.append("## Results of the action(s) you asked for last turn\n" + json.dumps(results, indent=2, ensure_ascii=False))
-        refused = _refused_note(results)
-        if refused:
-            parts.append(refused)
+    if warm:
+        parts.append(
+            "## What has happened so far\nYou are continuing this thread. The earlier transcript "
+            "and the results of earlier calls are already in your context."
+        )
+    else:
+        parts.append("## What has happened so far\n" + (ctx.get("transcript") or "(nothing yet)"))
+        if results:
+            parts.append("## Results of the action(s) you asked for last turn\n" + json.dumps(results, indent=2, ensure_ascii=False))
+            refused = _refused_note(results)
+            if refused:
+                parts.append(refused)
     if steers:
         said = "\n".join(
             f"- {s.get('name') or 'someone'}: {s.get('text') or s.get('body') or ''}"
@@ -225,31 +273,35 @@ def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
     if session.get("state_reason"):
         parts.append(f"## Why you were woken\n{session['state_reason']}")
 
-    parts.append("## What you may ask Talvan to do\n"
-                 "Talvan runs these itself, as the person who asked, at their levels. You cannot "
-                 "call them directly; you ask.\n" + _tools(ctx))
+    if bridge:
+        parts.append(_bridge_tools(ctx))
+        parts.append(_BRIDGE_HOW)
+    else:
+        parts.append("## What you may ask Talvan to do\n"
+                     "Talvan runs these itself, as the person who asked, at their levels. You cannot "
+                     "call them directly; you ask.\n" + _tools(ctx))
 
-    parts.append(
-        "## How to answer\n"
-        "1. Do the work with your own tools first. Read what you need; check your claims.\n"
-        "2. Write the answer the person should see. Honest: never claim a change "
-        "you only proposed. When a call puts words on an issue, the note is three parts: "
-        "one line on what changed or where it stopped, a short body on what it means and "
-        "what the person must do, and the branch names, commits, check names and paths in "
-        "`details`. " + notes.RULE + " If Talvan refuses it, the refusal names the counts: move "
-        "the rest into `details` and ask once more.\n"
-        "3. If — and only if — the work needs Talvan to do something (write a record, comment on "
-        "an issue, send a reply, read a record you cannot reach), end your message with exactly "
-        "one fenced block:\n\n"
-        "```talvan\n"
-        '{"calls": [{"name": "tool_name", "input": {"...": "..."}, "why": "one line, why this"}]}\n'
-        "```\n\n"
-        "Rules for that block: at most 12 calls; only names from the list above; `input` is a "
-        f"JSON object; every call that changes something needs `why`, one line, at most {WHY_MAX} "
-        "characters (it goes on the card a person decides); reads may omit it. Put nothing after "
-        "the block.\n"
-        "4. If no Talvan action is needed, end with no block. A turn with no calls ends the "
-        "session, and that is the normal way to finish.")
+        parts.append(
+            "## How to answer\n"
+            "1. Do the work with your own tools first. Read what you need; check your claims.\n"
+            "2. Write the answer the person should see. Honest: never claim a change "
+            "you only proposed. When a call puts words on an issue, the note is three parts: "
+            "one line on what changed or where it stopped, a short body on what it means and "
+            "what the person must do, and the branch names, commits, check names and paths in "
+            "`details`. " + notes.RULE + " If Talvan refuses it, the refusal names the counts: move "
+            "the rest into `details` and ask once more.\n"
+            "3. If — and only if — the work needs Talvan to do something (write a record, comment on "
+            "an issue, send a reply, read a record you cannot reach), end your message with exactly "
+            "one fenced block:\n\n"
+            "```talvan\n"
+            '{"calls": [{"name": "tool_name", "input": {"...": "..."}, "why": "one line, why this"}]}\n'
+            "```\n\n"
+            "Rules for that block: at most 12 calls; only names from the list above; `input` is a "
+            f"JSON object; every call that changes something needs `why`, one line, at most {WHY_MAX} "
+            "characters (it goes on the card a person decides); reads may omit it. Put nothing after "
+            "the block.\n"
+            "4. If no Talvan action is needed, end with no block. A turn with no calls ends the "
+            "session, and that is the normal way to finish.")
     if nudge:
         parts.append(f"## Correction\n{nudge}")
     return "\n\n".join(parts)
