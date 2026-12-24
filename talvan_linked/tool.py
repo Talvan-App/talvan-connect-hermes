@@ -121,6 +121,9 @@ def bridge_call_handler(args: Optional[dict] = None, session_id: str = "", **_kw
     binding, why = bridge.resolve(session_id, wait_ms=BRIDGE_WAIT_MS)
     if binding is None:
         return why
+    if binding.get("done"):
+        # Talvan closed this run already. A call now would take a step nobody is waiting for.
+        return ("Talvan has already closed this run, so nothing was sent. Answer the person now.")
     calls, bad = bridge.normalise_calls(args)
     if bad:
         return bad
@@ -153,14 +156,23 @@ def bridge_call_handler(args: Optional[dict] = None, session_id: str = "", **_kw
         out = client.step(run, step, "", bridge.call_body(to_send, catalogue))
     except (TalvanError, secrets.TokenError) as exc:
         # A post that did not land (or landed but timed out) must not leave this binding's step
-        # counter ahead of Talvan's: read where the session really is and line up again.
+        # counter ahead of Talvan's: read where the session really is and line up again. Whether
+        # it landed decides what the model is told: a post that landed must not be sent again.
+        landed: Optional[bool] = None
         try:
             ctx = client.context(run)
-            arrived = int(((ctx or {}).get("session") or {}).get("steps") or 0) + 1
-            bridge.set_next_step(session_id, arrived)
+            steps_now = int(((ctx or {}).get("session") or {}).get("steps") or 0)
+            bridge.set_next_step(session_id, steps_now + 1)
+            landed = steps_now >= step
         except Exception:  # noqa: BLE001 - the refusals below are the answer either way
             pass
         said = getattr(exc, "message", str(exc))
+        if landed:
+            return (f"Talvan took this call but did not answer ({said}). The step landed, so do not "
+                    "send it again: read what Talvan did instead.")
+        if landed is None:
+            return (f"Talvan did not take this call ({said}). It may have landed anyway: read what "
+                    "Talvan did before sending it again.")
         return f"Talvan did not take this call ({said}). Nothing was posted."
     binding = bridge.record_result(session_id, step, to_send, out) or binding
     rows = (out or {}).get("results") if isinstance(out, dict) else None

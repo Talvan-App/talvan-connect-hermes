@@ -79,6 +79,10 @@ UNREADABLE_BLOCK_TEXT = (
 # ExitTimeOut (ENG-105).
 STOP_JOIN_SECONDS = 5.0
 
+# The toolset that holds the bridge's tools (talvan_search, talvan_call) and the seat's
+# lookups. A turn whose toolsets leave it out cannot reach Talvan at all (ENG-218).
+BRIDGE_TOOLSET = "talvan"
+
 
 @dataclass
 class Turn:
@@ -1113,7 +1117,8 @@ class Seat:
         candidates: list[Optional[thinking.Model]] = list(order) if order else [None]
         # The deferred tool bridge (ENG-218): the turn's binding, and what the handlers did with
         # it (steps consumed, tools called, idempotency replays, whether the run already ended).
-        bridge_on = bool(getattr(self.settings, "tool_bridge", False))
+        # A turn that cannot see the bridge tools keeps the old brief (the catalogue pasted).
+        bridge_on = self._bridge_for(ctx)
         seed_step = int(next_step or 0) or (int((ctx.get("session") or {}).get("steps") or 0) + 1)
         step_cursor = seed_step
         turn_called: list[str] = []
@@ -1188,13 +1193,6 @@ class Seat:
                                     continue_name=continue_name, extra_env=extra_env,
                                     on_session=_open_binding)
                 except TurnError as exc:
-                    if binding is not None:
-                        binding.close()
-                        step_cursor = max(step_cursor, binding.next_step)
-                        turn_called = list(dict.fromkeys([*turn_called, *binding.called]))
-                        turn_done = turn_done or bool(binding.done)
-                        if binding.replays:
-                            turn_replays.update(binding.replays)
                     if exc.partial:
                         last_partial = exc.partial
                     if exc.kind == "stalled":
@@ -1228,13 +1226,17 @@ class Seat:
                            error=str(exc)[:300])
                     last_error = exc
                     break
-                if binding is not None:
-                    binding.close()
-                    step_cursor = max(step_cursor, binding.next_step)
-                    turn_called = list(dict.fromkeys([*turn_called, *binding.called]))
-                    turn_done = turn_done or bool(binding.done)
-                    if binding.replays:
-                        turn_replays.update(binding.replays)
+                finally:
+                    # The binding is this turn's: it goes when the turn ends, however it ended.
+                    # A file left behind would be found by the next turn on this session, and
+                    # the run would post its answer on a step Talvan had already counted.
+                    if binding is not None:
+                        binding.close()
+                        step_cursor = max(step_cursor, binding.next_step)
+                        turn_called = list(dict.fromkeys([*turn_called, *binding.called]))
+                        turn_done = turn_done or bool(binding.done)
+                        if binding.replays:
+                            turn_replays.update(binding.replays)
                 self.status.bump("turns")
                 log.info("turn for %s: %d chars, %d ms, session %s%s", run, len(turn.text),
                          turn.duration_ms, turn.session_id or "?",
@@ -1386,6 +1388,33 @@ class Seat:
                   _minutes_word(exc.minutes))
         return entry
 
+    def _warm_turn(self, ctx: dict, continue_name: str, session: dict) -> bool:
+        """Whether this turn may leave the transcript and last results out of the brief.
+
+        A continued Hermes thread already holds them, so the brief stops pasting them (ENG-218).
+        A turn without the bridge keeps the old brief, and that brief is the only place the
+        worker ever saw them: a continued thread without the bridge is still given them.
+        """
+        if not self._bridge_for(ctx):
+            return False
+        return (bool(continue_name) and int(session.get("steps") or 0) > 0
+                and not self.status.is_dead(self.status.attached_id()))
+
+    def _bridge_for(self, ctx: dict) -> bool:
+        """Whether this turn reaches Talvan's tools through the bridge (ENG-218).
+
+        The bridge needs the `talvan` toolset in the turn. A colleague's turn whose toolsets
+        leave that toolset out keeps the old brief instead — the catalogue is pasted and the
+        turn asks in a fenced block — rather than a brief that names tools it cannot see.
+        """
+        if not getattr(self.settings, "tool_bridge", False):
+            return False
+        toolsets = str(self._turn_settings(ctx).toolsets or "").strip()
+        if not toolsets:
+            return True
+        parts = [part.strip() for part in toolsets.split(",") if part.strip()]
+        return BRIDGE_TOOLSET in parts
+
     def _turn_settings(self, ctx: dict) -> Settings:
         """The settings one turn runs with.
 
@@ -1393,14 +1422,36 @@ class Seat:
         cannot reach the terminal even if the brief is ignored. Empty means the seat's own toolsets:
         the gate and the brief are then the only guard, which is stated plainly in the docs rather
         than pretended away.
+
+        The seat's own toolsets keep the `talvan` toolset when the bridge is on: the brief no
+        longer names Talvan's tools, so a turn that cannot see `talvan_search` and `talvan_call`
+        has no way to act on Talvan at all (ENG-218). A colleague's toolsets are the owner's own
+        words about that turn, and are left exactly as they are.
         """
-        if not self.settings.personal_agent or owner_match(self.settings, ctx) in ("id", "name"):
-            return self.settings
-        guest = str(getattr(self.settings, "guest_toolsets", "") or "").strip()
-        if not guest:
-            return self.settings
-        from dataclasses import replace
-        return replace(self.settings, toolsets=guest)
+        settings = self.settings
+        guest = ""
+        if settings.personal_agent and owner_match(settings, ctx) not in ("id", "name"):
+            guest = str(getattr(settings, "guest_toolsets", "") or "").strip()
+        if guest:
+            return replace(settings, toolsets=guest)
+        if getattr(settings, "tool_bridge", False):
+            settings = self._with_bridge_toolset(settings)
+        return settings
+
+    def _with_bridge_toolset(self, settings: Settings) -> Settings:
+        """Keep the bridge's toolset in the turn's toolsets.
+
+        An empty list keeps Hermes' own default toolsets, which already carry this plugin's
+        tools. A list that names other toolsets keeps them and gains `talvan`, so the two
+        bridge tools are always in the turn.
+        """
+        toolsets = str(settings.toolsets or "").strip()
+        if not toolsets:
+            return settings
+        parts = [part.strip() for part in toolsets.split(",") if part.strip()]
+        if BRIDGE_TOOLSET in parts:
+            return settings
+        return replace(settings, toolsets=",".join([*parts, BRIDGE_TOOLSET]))
 
     # -- what may leave ----------------------------------------------------
     def grants(self) -> dict:
@@ -1685,8 +1736,9 @@ class Seat:
                     break
                 # A continued Hermes thread already holds the transcript and last results, so the
                 # brief stops pasting them; a dead or fresh thread still gets them (ENG-218).
-                warm = (bool(continue_name) and int(session.get("steps") or 0) > 0
-                        and not self.status.is_dead(self.status.attached_id()))
+                # Only a bridge turn may leave them out: without the bridge the brief is the
+                # only place the worker ever saw them.
+                warm = self._warm_turn(ctx, continue_name, session)
                 try:
                     turn = self.think(run, ctx, steers=hb.take_steers(), results=results,
                                       step_no=steps, heartbeat=hb, called_tools=called_tools,

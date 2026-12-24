@@ -70,9 +70,10 @@ def _bridge_tools(ctx: dict) -> str:
         "- `talvan_call` {\"name\": \"...\", \"input\": {...}, \"why\": \"one line\"} runs one "
         "on Talvan and returns its result in this same turn. Pass up to 12 in a \"calls\" list "
         "to run a batch in one step.\n"
-        "Every write takes a one-line `why` (at most 200 characters). A refusal comes back in "
-        "the result: fix it and call again in this turn. Do not write a talvan fenced block; "
-        "talvan_call is how Talvan acts."
+        "Talvan runs these itself, as the person who asked, at their levels. Every write takes a "
+        "one-line `why` (at most 200 characters). A refusal comes back in the result: do not redo "
+        "the work, fix the note or the call and send it again in this turn. Do not write a talvan "
+        "fenced block; talvan_call is how Talvan acts."
     )
 
 
@@ -83,7 +84,8 @@ _BRIDGE_HOW = (
     "records. Their results come back to you at once, so a refusal is fixed and sent again in "
     "this turn.\n"
     "3. Write the answer the person should see. Honest: never claim a change you only proposed. "
-    + notes.RULE + " If Talvan refuses a note, fix it and call again in this turn.\n"
+    + notes.RULE + " If Talvan refuses a note, do not redo the work: fix the note and call again "
+    "in this turn.\n"
     "4. Your final message is your answer to the person. If no Talvan action is needed, just "
     "answer; a turn with no Talvan action ends the session, and that is the normal way to finish."
 )

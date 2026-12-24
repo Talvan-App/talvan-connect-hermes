@@ -189,6 +189,27 @@ class InlineResults(BridgeCase):
         steps = self.mock.step_bodies()
         self.assertEqual(len(steps), 1, "12 calls in one talvan_call cost one step")
         self.assertEqual(len(steps[0]["calls"]), 12)
+        # One step, however many calls it carries: the answer that follows posts on the next
+        # step, and Talvan expects that one.
+        binding = bridge.read_binding("sess-1")
+        self.assertIsNotNone(binding)
+        self.assertEqual(binding["next_step"], 2)
+        self.assertEqual(binding["calls"], 12)
+
+    def test_a_batch_of_two_calls_leaves_the_next_step_free(self):
+        self.bind()
+        calls = [{"name": "tracker_get_issue", "input": {"issue": "ENG-1"}},
+                 {"name": "tracker_get_issue", "input": {"issue": "ENG-2"}}]
+        self.call({"calls": calls})
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 1)
+        binding = bridge.read_binding("sess-1")
+        self.assertIsNotNone(binding)
+        self.assertEqual(binding["next_step"], 2, "a batch of two calls is one step, not two")
+        self.assertEqual(binding["calls"], 2)
+        # The answer that follows the batch takes the step Talvan expects next.
+        step, _snap, no_step = bridge.claim_step("sess-1", ["tracker_get_issue"])
+        self.assertEqual(step, 2, no_step)
 
     def test_a_refused_call_comes_back_in_the_result(self):
         self.bind()
@@ -344,6 +365,13 @@ class WakeSize(unittest.TestCase):
         self.assertIn("tracker_tool_20", brief)
         self.assertIn("```talvan", brief)
 
+    def test_the_bridge_note_says_who_runs_the_call_and_not_to_redo_the_work(self):
+        brief = prompt.build_prompt(self.CTX, bridge=True, warm=True)
+        # Talvan runs the calls itself, at the asker's levels.
+        self.assertIn("at their levels", brief)
+        # A refusal costs a note, not the work: fix it and send it again in the same turn.
+        self.assertIn("do not redo", brief)
+
 
 class EndToEnd(unittest.TestCase):
     """The seat runs a turn whose fake Hermes calls talvan_call itself, on its session id."""
@@ -408,6 +436,24 @@ class EndToEnd(unittest.TestCase):
         left = list((self.home / "plugin-data" / "talvan-linked-seat" / "bindings").glob("*.json"))
         self.assertEqual(left, [])
 
+    def test_a_batch_of_two_calls_posts_one_step_and_the_answer_on_step_two(self):
+        self.mock.queue_session("Bridge a batch", tools=_big_tools())
+        self.answers("Read two issues through the bridge.")
+        os.environ["TALVAN_BRIDGE_CALL"] = json.dumps({"calls": [
+            {"name": "tracker_get_issue", "input": {"issue": "ENG-218"}},
+            {"name": "tracker_get_issue", "input": {"issue": "ENG-219"}},
+        ]})
+
+        self.seat().run_forever(once=True)
+
+        steps = self.mock.step_bodies()
+        self.assertEqual(len(steps), 2, steps)
+        self.assertEqual(steps[0]["step"], 1)
+        self.assertEqual(len(steps[0]["calls"]), 2, "a batch of two calls is one step")
+        self.assertEqual(steps[1]["step"], 2, "the answer posts on the step after the batch")
+        self.assertEqual(steps[1]["calls"], [])
+        self.assertIn("through the bridge", steps[1]["text"])
+
     def test_a_finish_through_the_bridge_ends_the_run_without_a_second_step(self):
         self.mock.queue_session("Close it out", tools=_big_tools())
         self.answers("Done.")
@@ -438,6 +484,179 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(steps[0]["calls"], [])
         got = (self.home / "bridge-out.json").read_text(encoding="utf-8")
         self.assertIn("no live Talvan run binding", got)
+
+
+class Toolsets(BridgeCase):
+    """The bridge tools have to be in the turn, or the brief names tools the turn cannot see."""
+
+    def seat(self, **overrides) -> Seat:
+        values = dict(api_base=self.base, tool_bridge=True)
+        values.update(overrides)
+        return Seat(Settings(**values), token=self.mock.token)
+
+    def test_the_bridge_toolset_is_added_to_the_seat_toolsets(self):
+        seat = self.seat(toolsets="web")
+        settings = seat._turn_settings({"asker": {"id": "usr_owner"}, "session": {}})
+        self.assertEqual(settings.toolsets.split(","), ["web", "talvan"])
+
+    def test_a_guest_turn_keeps_the_owners_own_toolsets(self):
+        seat = self.seat(personal_agent=True, owner_id="usr_owner",
+                         guest_toolsets="web,memory")
+        ctx = {"asker": {"id": "usr_someone_else"}, "session": {}}
+        settings = seat._turn_settings(ctx)
+        self.assertEqual(settings.toolsets, "web,memory")
+        # That turn cannot see the bridge tools, so it keeps the old brief: the catalogue is
+        # pasted and the turn asks in a fenced block. The owner's words are not widened.
+        self.assertFalse(seat._bridge_for(ctx))
+
+    def test_a_guest_turn_that_names_the_toolset_uses_the_bridge(self):
+        seat = self.seat(personal_agent=True, owner_id="usr_owner",
+                         guest_toolsets="web,talvan")
+        ctx = {"asker": {"id": "usr_someone_else"}, "session": {}}
+        self.assertTrue(seat._bridge_for(ctx))
+
+    def test_without_the_bridge_the_toolsets_are_untouched(self):
+        seat = self.seat(toolsets="web", tool_bridge=False)
+        settings = seat._turn_settings({"asker": {"id": "usr_owner"}, "session": {}})
+        self.assertEqual(settings.toolsets, "web")
+
+    def test_no_toolsets_means_hermes_keeps_its_own(self):
+        seat = self.seat(toolsets="")
+        settings = seat._turn_settings({"asker": {"id": "usr_owner"}, "session": {}})
+        self.assertEqual(settings.toolsets, "")
+
+    def test_the_owners_own_turn_uses_the_bridge(self):
+        seat = self.seat(toolsets="web")
+        self.assertTrue(seat._bridge_for({"asker": {"id": "usr_owner"}, "session": {}}))
+
+
+class WarmTurn(BridgeCase):
+    """Only a bridge turn may leave the transcript and the last results out of the brief."""
+
+    def seat(self, **overrides) -> Seat:
+        values = dict(api_base=self.base)
+        values.update(overrides)
+        return Seat(Settings(**values), token=self.mock.token)
+
+    def ctx(self, asker_id: str = "usr_owner") -> dict:
+        return {"asker": {"id": asker_id}, "session": {}}
+
+    def test_a_continued_thread_with_the_bridge_is_warm(self):
+        seat = self.seat(tool_bridge=True, thread_continue=True)
+        self.assertTrue(seat._warm_turn(self.ctx(), "talvan-ags_test",
+                                        {"id": "ags_test", "steps": 2}))
+
+    def test_a_continued_thread_without_the_bridge_is_not_warm(self):
+        seat = self.seat(tool_bridge=False, thread_continue=True)
+        self.assertFalse(seat._warm_turn(self.ctx(), "talvan-ags_test",
+                                         {"id": "ags_test", "steps": 2}))
+
+    def test_a_fresh_thread_is_never_warm(self):
+        seat = self.seat(tool_bridge=True, thread_continue=True)
+        self.assertFalse(seat._warm_turn(self.ctx(), "talvan-ags_test",
+                                         {"id": "ags_test", "steps": 0}))
+
+    def test_no_continued_thread_is_never_warm(self):
+        seat = self.seat(tool_bridge=True, thread_continue=True)
+        self.assertFalse(seat._warm_turn(self.ctx(), "", {"id": "ags_test", "steps": 2}))
+
+
+class BindingFiles(BridgeCase):
+    """The binding file and the lock that guards it."""
+
+    def test_removing_a_binding_keeps_the_lock_file(self):
+        self.bind()
+        bridge.remove_binding("sess-1")
+        self.assertIsNone(bridge.read_binding("sess-1"))
+        # The lock file stays: a new one would be a different inode, and two turns would then
+        # hold "the same" lock at once.
+        self.assertTrue((self.bindings / "sess-1.lock").exists())
+
+    def test_removing_another_runs_binding_leaves_it_alone(self):
+        self.bind()
+        bridge.remove_binding("sess-1", run="agr_other")
+        self.assertIsNotNone(bridge.read_binding("sess-1"))
+
+    def test_a_binding_from_a_dead_process_is_pruned(self):
+        self.bind("sess-dead", pid=999999)
+        self.assertIsNotNone(bridge.read_binding("sess-dead"))
+        self.assertEqual(bridge.prune_dead(), 1)
+        self.assertIsNone(bridge.read_binding("sess-dead"))
+
+    def test_a_live_binding_is_never_pruned(self):
+        self.bind("sess-live")
+        self.assertEqual(bridge.prune_dead(), 0)
+        self.assertIsNotNone(bridge.read_binding("sess-live"))
+
+
+class AClosedRun(BridgeCase):
+    """Talvan closed the run: a call now takes a step nobody is waiting for."""
+
+    def test_a_call_after_the_run_is_closed_takes_no_step(self):
+        self.bind()
+        self.call({"name": "finish", "input": {"summary": "Bridge is in."}})
+        before = bridge.read_binding("sess-1")
+        self.assertIsNotNone(before)
+        step_before = before["next_step"]
+        out = self.call({"name": "tracker_get_issue", "input": {"issue": "ENG-218"}})
+        self.assertIn("already closed", out)
+        self.assertEqual(len(self.mock.step_bodies()), 1)
+        after = bridge.read_binding("sess-1")
+        self.assertIsNotNone(after)
+        self.assertEqual(after["next_step"], step_before)
+
+
+class APostThatFailed(BridgeCase):
+    """A post that did not land, and a post that landed but never came back."""
+
+    def test_a_post_that_landed_but_timed_out_says_so(self):
+        self.bind()
+
+        def landed(run_id, body):
+            # The step landed; the answer never came back.
+            self.mock._session(run_id)["steps"] = int(body.get("step") or 0)
+            return 504, {"error": "the request timed out"}
+
+        self.mock.apply_step = landed
+        out = self.call({"name": "tracker_get_issue", "input": {"issue": "ENG-218"}})
+        self.assertNotIn("Nothing was posted", out)
+        self.assertIn("landed", out)
+
+    def test_a_post_that_never_landed_says_nothing_was_posted(self):
+        self.bind()
+
+        def refused(run_id, body):
+            return 400, {"error": "This session is at step 0; send step 1."}
+
+        self.mock.apply_step = refused
+        out = self.call({"name": "tracker_get_issue", "input": {"issue": "ENG-218"}})
+        self.assertIn("Nothing was posted", out)
+
+
+class UnexpectedFailure(BridgeCase):
+    """A turn that fails in a way nobody planned leaves no binding behind."""
+
+    def test_a_turn_that_dies_oddly_leaves_no_binding(self):
+        from talvan_linked import supervisor as supervisor_mod
+
+        seat = Seat(Settings(api_base=self.base, tool_bridge=True), token=self.mock.token)
+        ctx = self.mock.context_payload(self.run["id"])
+
+        def boom(brief, settings, **kwargs):
+            hook = kwargs.get("on_session")
+            if hook:
+                hook("sess-boom")
+            raise ValueError("something went wrong")
+
+        original = supervisor_mod.run_turn
+        supervisor_mod.run_turn = boom
+        try:
+            with self.assertRaises(ValueError):
+                seat.think(self.run["id"], ctx)
+        finally:
+            supervisor_mod.run_turn = original
+        left = sorted(p.name for p in self.bindings.glob("*.json"))
+        self.assertEqual(left, [], "the binding of a turn that died is removed")
 
 
 if __name__ == "__main__":

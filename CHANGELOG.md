@@ -26,6 +26,24 @@ The tool bridge (ENG-218): Talvan's tools are two deferred Hermes tools instead 
 - `hermes_turn.run_turn` takes `on_session`: called with the turn's Hermes session id as soon as
   the stream names it, so the binding exists before the model's first tool call.
 
+Fixes found when the bridge was reviewed:
+
+- **A batch of calls is one step.** Two calls in one `talvan_call` took two step numbers, so the
+  answer that followed asked for a step Talvan never expected and the run failed. The step counter
+  now moves by one step, whatever the batch carries.
+- **The brief and the turn agree.** A turn whose toolsets left the `talvan` toolset out (a
+  colleague's turn, when the owner named `guest_toolsets`) got the bridge brief and could not see
+  the bridge tools. The seat's own toolsets now keep `talvan`; a colleague's toolsets are the
+  owner's own words and are left alone, and that turn keeps the old brief with the catalogue.
+- **A continued thread without the bridge keeps its transcript.** Leaving the transcript out was
+  only ever safe for a bridge turn.
+- **The bridge note says the levels again**, and says not to redo the work after a refusal.
+- **The binding goes when the turn ends, however it ended.** A turn that failed in a way nobody
+  planned left its binding behind; the leftovers of dead turns are pruned, the binding is removed
+  under the lock, and the lock file is never removed (a new one would lock a different inode).
+- **A post that landed but never came back says so**, instead of claiming nothing was posted. A
+  run Talvan has already closed takes no more steps.
+
 What to do: update and restart the seat when idle. `talvan_search` and `talvan_call` appear in
 the `talvan` toolset; no config change is needed.
 

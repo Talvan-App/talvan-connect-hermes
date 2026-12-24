@@ -179,21 +179,60 @@ def update_binding(session_id: str, change) -> Optional[dict]:
 
 
 def remove_binding(session_id: str, run: str = "") -> None:
-    """Remove this turn's binding; with ``run``, only when it is still that run's."""
+    """Remove this turn's binding; with ``run``, only when it is still that run's.
+
+    The check and the unlink happen under the session's lock, so a writer that is mid-post is
+    never left writing into a file that has gone. The lock file itself is never removed: a
+    second writer would create a new one and lock a different inode, and two turns would then
+    hold "the same" lock at once.
+    """
     if not _safe_session(session_id):
         return
     try:
-        if run:
+        with _locked(session_id):
             data = read_binding(session_id)
-            if data is not None and data.get("run") != run:
+            if run and data is not None and data.get("run") != run:
                 return
-        binding_path(session_id).unlink()
+            try:
+                binding_path(session_id).unlink()
+            except OSError:
+                pass
     except OSError:
         pass
+
+
+def prune_dead(keep: str = "") -> int:
+    """Remove the bindings whose supervisor process is gone; a crash left them behind.
+
+    Answers how many were removed. A binding whose process is alive is never touched, and
+    ``keep`` names this turn's own session, which is written again after this runs.
+    """
+    removed = 0
     try:
-        _lock_path(session_id).unlink()
+        paths = sorted(bindings_dir().glob("*.json"))
     except OSError:
-        pass
+        return 0
+    for path in paths:
+        session_id = path.stem
+        if not _safe_session(session_id) or session_id == keep:
+            continue
+        data = _read_path(path)
+        if data is None or _alive(data.get("pid")):
+            continue
+        try:
+            with _locked(session_id):
+                # Read again under the lock: the owner may have written a live binding since.
+                fresh = _read_path(path)
+                if fresh is None or _alive(fresh.get("pid")):
+                    continue
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        except OSError:
+            continue
+    return removed
 
 
 def resolve(session_id: str, wait_ms: int = 0) -> tuple[Optional[dict], str]:
@@ -235,7 +274,10 @@ def claim_step(session_id: str, names: list[str], count: int = 1,
             pid = (data or {}).get("pid")
             if data is not None and _alive(pid):
                 step = int(data.get("next_step") or 1)
-                data["next_step"] = step + max(1, int(count))
+                # One step, however many calls it carries: Talvan counts a step, not a call.
+                # Counting the calls here left the turn's answer asking for a step Talvan never
+                # expected, and the run failed with a 400.
+                data["next_step"] = step + 1
                 data["calls"] = int(data.get("calls") or 0) + max(1, int(count))
                 called = [str(n) for n in (data.get("called") or [])]
                 called.extend(str(n) for n in names if n)
@@ -312,6 +354,11 @@ class TurnBinding:
         sid = str(session_id or "")
         if not _safe_session(sid):
             return
+        # A turn that died left its binding behind; the leftovers of those turns go now.
+        try:
+            prune_dead(keep=sid)
+        except OSError:
+            pass
         self.hermes_session = sid
         self.opened_at = _now()
         try:
