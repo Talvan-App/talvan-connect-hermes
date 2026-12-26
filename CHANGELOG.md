@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.12.0 — 2026-12-24
+
+The tool bridge (ENG-218): Talvan's tools are two deferred Hermes tools instead of 70 KB of schemas.
+
+- **Wake**: the brief no longer pastes the run's tool catalogue (45 tools, ~70 KB of a 91 KB
+  wake). It names `talvan_search` and `talvan_call` and says so in three lines. A wake that
+  continues a live Hermes thread also stops re-pasting the transcript and last results; a cold
+  thread still gets them. A bridge wake measures under 15 KB.
+- **`talvan_search`** `{query, limit}`: ranks this run's own catalogue (name first, then words in
+  name and description) and returns `{name, description, input, write, needs_why}`. Only tools
+  Talvan offered the run are ever returned.
+- **`talvan_call`** `{name, input, why}` or `{calls: [...]}` (up to 12, one step): checks the
+  arguments against the tool's schema and the note shape before posting, then posts one step and
+  returns Talvan's `results` fenced as data in the same turn. A refusal or a missing `why` comes
+  back in the result and is fixed in the turn; a refusal spends no step. `idempotency_key` replays
+  return the stored result without posting again. Approval proposals come back inline.
+- **Binding**: the supervisor writes one binding file per Hermes turn as soon as the stream names
+  its session (run, session, api base, next step, the run's catalogue), keyed by that session id
+  and mode 0600, and removes it when the turn ends. Step numbers are allocated under a file lock;
+  the turn's final answer posts on the next free step. A handler on a session with no live
+  binding, or one matching two, is refused in plain words and posts nothing.
+- New setting `tool_bridge` (default true, `TALVAN_TOOL_BRIDGE`); off restores 0.11.0's brief and
+  fenced block. New tools in the `talvan` toolset: `talvan_search`, `talvan_call`.
+- `hermes_turn.run_turn` takes `on_session`: called with the turn's Hermes session id as soon as
+  the stream names it, so the binding exists before the model's first tool call.
+
+Fixes found when the bridge was reviewed:
+
+- **A batch of calls is one step.** Two calls in one `talvan_call` took two step numbers, so the
+  answer that followed asked for a step Talvan never expected and the run failed. The step counter
+  now moves by one step, whatever the batch carries.
+- **The brief and the turn agree.** A turn whose toolsets left the `talvan` toolset out (a
+  colleague's turn, when the owner named `guest_toolsets`) got the bridge brief and could not see
+  the bridge tools. The seat's own toolsets now keep `talvan`; a colleague's toolsets are the
+  owner's own words and are left alone, and that turn keeps the old brief with the catalogue.
+- **A continued thread without the bridge keeps its transcript.** Leaving the transcript out was
+  only ever safe for a bridge turn.
+- **The bridge note says the levels again**, and says not to redo the work after a refusal.
+- **The binding goes when the turn ends, however it ended.** A turn that failed in a way nobody
+  planned left its binding behind; the leftovers of dead turns are pruned, the binding is removed
+  under the lock, and the lock file is never removed (a new one would lock a different inode).
+- **A post that landed but never came back says so**, instead of claiming nothing was posted. A
+  run Talvan has already closed takes no more steps.
+
+What to do: update and restart the seat when idle. `talvan_search` and `talvan_call` appear in
+the `talvan` toolset; no config change is needed.
+
 ## 0.11.0 — 2026-12-23
 
 Coding runs without a run GitHub token still get a lane and their own branch (the fallback path).

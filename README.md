@@ -373,6 +373,7 @@ Secrets go to the profile's `.env`, never `config.yaml`.
 | `lanes_dir` | empty | the coding seat's ready checkouts (`lane1`, `lane2` …): each run claims one lane and a branch when Talvan sends a repository; empty keeps `cwd` |
 | `workspace_host` | empty | the machine name Talvan shows beside a run's branch; empty uses this machine's hostname |
 | `thread_continue` | false | continue the same Hermes thread for a Talvan session (`hermes chat --continue talvan-<session>`) |
+| `tool_bridge` | true | Talvan's tools become two Hermes tools (`talvan_search`, `talvan_call`) and the wake stops pasting the tool catalogue; each call returns Talvan's result in the same turn. Off restores the pasted catalogue and the fenced `talvan` block. The seat's own `toolsets` keep the `talvan` toolset, so the two tools are always in the turn |
 | `personal_agent` | false | only the owner's asks run |
 | `owner_id` | empty | the hard gate; the `asker.id` of the owner |
 | `owner_names` | empty | weaker fallback while `owner_id` is unknown |
@@ -380,7 +381,7 @@ Secrets go to the profile's `.env`, never `config.yaml`.
 | `labels_db` | empty | optional SQLite sidecar of page scope labels |
 | `release_mode` | `refuse` | `refuse` blocks every non-owner ask; `draft` accepts an ask the owner approved and holds its reply |
 | `draft_for` | empty | legacy fallback for a server without `ask_held`: who may wake a draft seat; `*` for everyone, empty for nobody |
-| `guest_toolsets` | empty | optional narrower `-t` list for a guest turn |
+| `guest_toolsets` | empty | optional narrower `-t` list for a guest turn. A guest turn whose list leaves the `talvan` toolset out cannot use the bridge, so it keeps the old brief: the catalogue is pasted and the turn asks in a fenced block |
 | `grants_path` | empty | standing grants; empty reads `plugin-data/…/grants.json` |
 | `session_source` | `cli` | the `--source` label for each turn; the seat falls back cli → oneshot → tool if the gateway refuses one |
 
@@ -389,7 +390,7 @@ Environment overrides: `TALVAN_API_BASE`, `TALVAN_WAIT_SECONDS`,
 `TALVAN_TURN_FIRST_EVENT`, `TALVAN_MAX_STEPS`, `TALVAN_STOP_GRACE`,
 `TALVAN_UPDATE_CHECK_SECONDS`, `TALVAN_CONCURRENCY`, `TALVAN_TURN_MODEL`,
 `TALVAN_TURN_PROVIDER`, `TALVAN_TURN_TOOLSETS`, `TALVAN_TURN_CWD`,
-`TALVAN_LANES_DIR`, `TALVAN_WORKSPACE_HOST`, `TALVAN_THREAD_CONTINUE`,
+`TALVAN_LANES_DIR`, `TALVAN_WORKSPACE_HOST`, `TALVAN_THREAD_CONTINUE`, `TALVAN_TOOL_BRIDGE`,
 `TALVAN_PERSONAL_AGENT`, `TALVAN_OWNER_ID`, `TALVAN_OWNER_NAMES`,
 `TALVAN_OWNER_DISPLAY_NAME`, `TALVAN_LABELS_DB`, `TALVAN_RELEASE_MODE`,
 `TALVAN_DRAFT_FOR`, `TALVAN_GUEST_TOOLSETS`, `TALVAN_GRANTS_PATH`,

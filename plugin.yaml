@@ -1,5 +1,5 @@
 name: talvan-linked-seat
-version: "0.11.0"
+version: "0.12.0"
 label: Talvan Connect
 manifest_version: 2
 description: Run a Talvan agent seat on this machine — one outbound long-poll and a 25 s heartbeat per concurrent run, and a real Hermes turn per wake. Talvan keeps the work and the record; this machine does the thinking.
@@ -15,6 +15,8 @@ provides_tools:
   - talvan_get_issue
   - talvan_search_issues
   - talvan_receipt
+  - talvan_search
+  - talvan_call
 provides_hooks: []
 capabilities: []
 requires_env: []
@@ -109,6 +111,11 @@ config_schema:
     default: false
     label: Continue the thread
     description: "Continue the same Hermes thread for a Talvan session (hermes chat --continue talvan-<session>), so a follow-up or send-back keeps its context."
+  tool_bridge:
+    type: bool
+    default: true
+    label: Deferred tool bridge
+    description: "Talvan's tools become two Hermes tools (talvan_search, talvan_call) and the wake stops pasting the tool catalogue; a call returns Talvan's result in the same turn. Off restores the pasted catalogue and the fenced talvan block."
   personal_agent:
     type: bool
     default: false

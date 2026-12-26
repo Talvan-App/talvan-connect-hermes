@@ -53,6 +53,7 @@ itself off as the seat's own words.
 | `workspace.py` | the coding seat's lane pool, branch cut and GitHub token env | git and the filesystem are the only state outside Talvan; one module owns them |
 | `thinking.py` | model order from `models`/`routes`, failure classification, step `usage`/`route` reports | pure translation between Talvan's agent-page order, Hermes' usage ledger and what a step reports |
 | `prompt.py` | build the brief, parse the answer | the prompt is the product surface the model sees; tests pin its phrases |
+| `bridge.py` | the turn binding, tool search and local validation for `talvan_search` / `talvan_call` (ENG-218) | the binding file is the one piece of state shared between the seat process and the Hermes gateway's tool handlers; one module owns it |
 | `notes.py` | check calls before posting: Talvan's note shape (port of `tracker/words.rs`) and the one-line why | a refusal costs a step and a turn; asking before posting costs neither the step nor the record |
 | `release.py` | the disclosure decision (`send`/`summarise`/`hold`/`deflect`) | a pure function, deliberately small, shared by the seat and the brief |
 | `secrets.py` | token resolution and redaction | one order, one place to audit |

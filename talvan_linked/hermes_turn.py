@@ -194,12 +194,15 @@ def run_turn(prompt: str, settings: Settings, cancel: Optional[threading.Event] 
              first_event: Optional[float] = None,
              progress: Optional[Progress] = None,
              model: Optional[str] = None, provider: Optional[str] = None,
-             continue_name: str = "", extra_env: Optional[dict] = None) -> TurnResult:
+             continue_name: str = "", extra_env: Optional[dict] = None,
+             on_session: Optional[Callable[[str], None]] = None) -> TurnResult:
     """Run one turn, negotiating the session source when the gateway refuses the configured one.
 
     ``model`` and ``provider`` pin the model for this turn (the order Talvan sent); left out, the
     seat's own settings decide. ``extra_env`` is merged into the turn's environment (a coding
     seat's run token, workspace paths). ``continue_name`` continues that Hermes session by name.
+    ``on_session`` is called with the turn's Hermes session id as soon as the stream names it, so
+    the seat can bind its tool bridge before the model's first tool call (ENG-218).
     """
     wanted = (str(getattr(settings, "session_source", "") or "").strip() or DEFAULT_SOURCE)
     deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
@@ -209,7 +212,8 @@ def run_turn(prompt: str, settings: Settings, cancel: Optional[threading.Event] 
         try:
             return _run_once(prompt, settings, source, cancel=cancel, timeout=left, idle=idle,
                              first_event=first_event, progress=progress, model=model,
-                             provider=provider, continue_name=continue_name, extra_env=extra_env)
+                             provider=provider, continue_name=continue_name, extra_env=extra_env,
+                             on_session=on_session)
         except TurnError as exc:
             if "does not support source" not in str(exc):
                 raise
@@ -225,7 +229,8 @@ def _run_once(prompt: str, settings: Settings, source: str,
               idle: Optional[float] = None, first_event: Optional[float] = None,
               progress: Optional[Progress] = None,
               model: Optional[str] = None, provider: Optional[str] = None,
-              continue_name: str = "", extra_env: Optional[dict] = None) -> TurnResult:
+              continue_name: str = "", extra_env: Optional[dict] = None,
+              on_session: Optional[Callable[[str], None]] = None) -> TurnResult:
     """Run one turn. Raises TurnError when the turn produced no final message.
 
     The turn stops on silence, not on its length: ``idle`` seconds with no stream event once one
@@ -307,6 +312,7 @@ def _run_once(prompt: str, settings: Settings, source: str,
     calls = 0
     files: set[str] = set()
     turn_session = ""
+    session_announced = ""
     stopped = ""
     stop_kind = ""
     stop_minutes = 0
@@ -339,6 +345,7 @@ def _run_once(prompt: str, settings: Settings, source: str,
 
     def handle(line: str) -> None:
         nonlocal result, result_at, last_event, seen_event, calls, events, turn_session
+        nonlocal session_announced
         line = line.strip()
         if not line:
             return
@@ -352,6 +359,12 @@ def _run_once(prompt: str, settings: Settings, source: str,
             # Named as soon as the turn starts, so a turn that later goes quiet still leaves
             # the id of the thread it was on.
             turn_session = str(event["session_id"])
+            if on_session is not None and turn_session != session_announced:
+                session_announced = turn_session
+                try:
+                    on_session(turn_session)
+                except Exception:  # noqa: BLE001 - a binding failure never stops the turn
+                    log.debug("on_session hook failed for %s", turn_session, exc_info=True)
         # `system/init` is written before the agent starts, so it is not proof the model is
         # alive: a cold load that follows still gets the longer first-event allowance.
         if kind != "system":
