@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.11.1 — 2026-12-27
+
+A GitHub token in the profile's `.env` no longer quietly replaces a coding run's own token (ENG-228).
+
+- **Why**: Hermes loads the profile's `.env` over the environment a turn starts with, and its
+  launch-only exceptions do not include GitHub tokens. A `GH_TOKEN=` line left over from an
+  outage made `gh pr create` open every pull request as the person; under Talvan's last-pusher
+  approval rule they could never approve their own pull request, and nothing said why for a day.
+- **The seat refuses such a run**: when the run has a token, `workspace.guard_run_token` reads the
+  one `.env` the turn will load (`HERMES_HOME/.env`; profiles are islands, so no other) and, if it
+  sets `GH_TOKEN` or `GITHUB_TOKEN`, ends the run before any git call with the file, the line and
+  the fix. The lane goes back. Without a run token the line stays what it was: the machine's own
+  credential for the no-token fallback. Event: `workspace.token_shadowed`.
+- **`hermes talvan doctor`** warns about the same line, and counts it as a problem on a coding
+  seat (`lanes_dir` set), so it is seen before a run is lost.
+
+What to do: update and restart the seat when idle; run `hermes talvan doctor` on each seat machine.
+
 ## 0.11.0 — 2026-12-23
 
 Coding runs without a run GitHub token still get a lane and their own branch (the fallback path).

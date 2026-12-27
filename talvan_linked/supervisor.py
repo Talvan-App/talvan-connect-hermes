@@ -1591,6 +1591,9 @@ class Seat:
                         "branch_prefix": workspace_mod.seat_prefix(str(agent.get("handle") or ""))
                     }
                     try:
+                        # Before any git call: a token the profile's .env would replace must stop
+                        # the run here, not inside the turn as a pull request opened as the person.
+                        workspace_mod.guard_run_token(gh)
                         ws = workspace_mod.prepare(
                             lane.path, gh, resume=bool(meta.get("resume")),
                             prev_workspace=meta.get("workspace") or {}, run=run,
@@ -1613,6 +1616,24 @@ class Seat:
                                    next="Talvan: link the repo to the issue's team, press "
                                         "Protect main, and give the app Contents: write and "
                                         "Administration: write")
+                    except workspace_mod.TokenShadowed as exc:
+                        # Not a lane to run without: with no lane the turn would fall back to this
+                        # machine's own credentials, which is the shadow itself. End the run with
+                        # the line to delete, and leave the lane free for the next one.
+                        log.error("run %s: %s", run, exc)
+                        record("workspace.token_shadowed", run=run, error=str(exc)[:300])
+                        self.status.update_run(run, last_error=f"token shadowed: {exc}"[:300])
+                        lane.release()
+                        lane = None
+                        ws = None
+                        extra_env = None
+                        lane_cwd = None
+                        try:
+                            self.client.end(run, error=str(exc))  # type: ignore[union-attr]
+                            ended_early = True
+                        except TalvanError as end_exc:
+                            log.warning("run %s: could not end it as refused (%s)", run, end_exc.message)
+                        return
                     except workspace_mod.WorkspaceError as exc:
                         log.warning("run %s: workspace not ready: %s", run, exc)
                         record("workspace.failed", run=run, error=str(exc)[:300])

@@ -9,8 +9,10 @@ import json
 import subprocess
 import sys
 import time
+from pathlib import Path
+from typing import Optional
 
-from . import boot, guide, secrets, supervisor
+from . import boot, guide, secrets, supervisor, workspace
 from .config import load_settings
 from .protocol import Client, Refused, TalvanError
 
@@ -707,6 +709,23 @@ def gate_warnings(settings) -> list[str]:
     return warnings
 
 
+def token_shadow_warning(env_file: Path) -> Optional[str]:
+    """A GitHub token in the profile's ``.env``, which would replace a coding run's own (ENG-228).
+
+    Hermes loads that file over the turn's environment, so the run's pull requests would be
+    opened as the person, who could then never approve them. The seat refuses such a run; this
+    says so before one is lost.
+    """
+    shadow = workspace.shadowed_github_token(env_file)
+    if shadow is None:
+        return None
+    name, number = shadow
+    return (f"{env_file}:{number} sets {name}: Hermes loads the profile's .env over the turn's "
+            "environment, so a coding run's pull requests would be opened as you, and you could "
+            f"never approve them. The seat refuses such a run. Fix: delete or comment out the "
+            f"{name} line.")
+
+
 def diagnose(turn_check: bool = False) -> dict:
     """Everything `hermes talvan doctor` knows, as data a bug report can carry."""
     settings = load_settings()
@@ -751,6 +770,13 @@ def diagnose(turn_check: bool = False) -> dict:
             report["problems"] += 1
         except TalvanError as exc:
             report["seat"] = {"error": f"unreachable: {exc.message}"}
+            report["problems"] += 1
+
+    shadow = token_shadow_warning(workspace.profile_env_file())
+    if shadow:
+        report["warnings"].append(shadow)
+        if settings.lanes_dir:
+            # A coding seat would refuse every run that has a token until the line is gone.
             report["problems"] += 1
 
     if turn_check:

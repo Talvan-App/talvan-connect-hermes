@@ -7,12 +7,28 @@ out from a stranger's ask.
 
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from talvan_linked.cli import gate_warnings  # noqa: E402
+from talvan_linked.cli import gate_warnings, token_shadow_warning  # noqa: E402
 from talvan_linked.config import Settings  # noqa: E402
+
+
+class TokenShadowWarning(unittest.TestCase):
+    def test_a_github_token_line_in_the_profile_env_is_named_with_its_fix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("TALVAN_RUNTIME_TOKEN=tvr_x\n", encoding="utf-8")
+            self.assertIsNone(token_shadow_warning(env_file))
+            env_file.write_text("# GH_TOKEN=old\nGITHUB_TOKEN=ghp_mine\n", encoding="utf-8")
+            warning = token_shadow_warning(env_file)
+            self.assertIn(f"{env_file}:2 sets GITHUB_TOKEN", warning)
+            self.assertIn("refuses such a run", warning)
+            self.assertIn("delete or comment out", warning.lower())
+            self.assertNotIn("ghp_mine", warning)
 
 
 class GateWarnings(unittest.TestCase):
