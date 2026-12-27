@@ -119,6 +119,96 @@ class Workspace(unittest.TestCase):
                                 run="agr_def", task="ENG-186: flaky bench", settings=Settings())
         self.assertEqual(ws2["branch"], ws["branch"])
         self.assertTrue((lane / "WIP.txt").exists(), "a resumed lane keeps uncommitted work")
+        self.assertNotIn("rescue", ws2, "nothing local-only, nothing to rescue")
+
+    def _lane_with_a_local_commit(self):
+        """A lane on a branch the remote has, holding one commit that origin does not."""
+        lane = self.lanes / "lane1"
+        ws = workspace.prepare(lane, self.github, resume=False, run="agr_abc123456789",
+                               task="ENG-186: flaky bench", settings=Settings())
+        branch = ws["branch"]
+        pushed = git(lane, "push", "-q", "origin", branch)
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        (lane / "WIP.txt").write_text("local work\n")
+        git(lane, "add", "WIP.txt")
+        made = git(lane, "commit", "-q", "-m", "local only")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        return lane, ws, branch
+
+    def test_a_resumed_lane_saves_local_commits_to_a_rescue_branch(self):
+        lane, ws, branch = self._lane_with_a_local_commit()
+        local_head = git(lane, "rev-parse", "HEAD").stdout.strip()
+        ws2 = workspace.prepare(lane, self.github, resume=True, prev_workspace=ws,
+                                run="agr_def", task="ENG-186: flaky bench", settings=Settings())
+        target = f"wip/{branch}-rescue-{workspace.utc_date()}"
+        self.assertEqual(ws2.get("rescue"), {"commits": 1, "branch": target})
+        # the commits are on the remote under the rescue branch...
+        saved = git(self.root / "origin.git", "rev-parse", "--verify", f"refs/heads/{target}")
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertEqual(saved.stdout.strip(), local_head)
+        # ...and the lane is back on the branch exactly as origin has it.
+        self.assertEqual(ws2["branch"], branch)
+        self.assertEqual(git(lane, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), branch)
+        self.assertEqual(git(lane, "rev-parse", "HEAD").stdout.strip(),
+                         git(lane, "rev-parse", f"origin/{branch}").stdout.strip())
+        self.assertFalse((lane / "WIP.txt").exists())
+
+    def test_a_refused_rescue_push_stops_cleanly_and_leaves_the_lane_untouched(self):
+        lane, ws, branch = self._lane_with_a_local_commit()
+        head = git(lane, "rev-parse", "HEAD").stdout.strip()
+        hook = self.root / "origin.git" / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\necho 'refused by test' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        with self.assertRaises(workspace.RescueError) as caught:
+            workspace.prepare(lane, self.github, resume=True, prev_workspace=ws,
+                              run="agr_def", task="ENG-186: flaky bench", settings=Settings())
+        err = caught.exception
+        self.assertEqual(err.commits, 1)
+        self.assertEqual(err.branch, branch)
+        self.assertEqual(err.target, f"wip/{branch}-rescue-{workspace.utc_date()}")
+        # the lane is exactly as it was: same commit, the work still there, nothing pushed
+        self.assertEqual(git(lane, "rev-parse", "HEAD").stdout.strip(), head)
+        self.assertEqual(git(lane, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), branch)
+        self.assertTrue((lane / "WIP.txt").exists())
+        self.assertEqual(git(self.root / "origin.git", "branch", "--list", "wip/*").stdout.strip(),
+                         "")
+
+    def test_a_fresh_branch_still_resets_the_lane_without_a_rescue(self):
+        lane = self.lanes / "lane1"
+        (lane / "stale.txt").write_text("old work\n")
+        git(lane, "add", "stale.txt")
+        git(lane, "commit", "-q", "-m", "stale work")
+        ws = workspace.prepare(lane, self.github, resume=False, run="agr_abc123456789",
+                               task="ENG-186: flaky bench", settings=Settings())
+        self.assertNotIn("rescue", ws)
+        self.assertFalse((lane / "stale.txt").exists(), "a fresh branch starts clean")
+        self.assertEqual(git(lane, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(),
+                         ws["branch"])
+        self.assertEqual(git(self.root / "origin.git", "branch", "--list", "wip/*").stdout.strip(),
+                         "")
+
+    def test_the_rescue_note_passes_the_note_rule_and_keeps_names_in_details(self):
+        from talvan_linked import notes  # noqa: E402
+        branch = "seat/patch/eng-186-23456789"
+        target = f"wip/{branch}-rescue-2026-12-28"
+        call = workspace.rescue_note({"commits": 3, "branch": target}, "ENG-186", branch)
+        self.assertEqual(call["name"], "tracker_comment_issue")
+        self.assertEqual(call["input"]["issue"], "ENG-186")
+        self.assertLessEqual(len(call["why"]), 200)
+        self.assertIsNone(notes.refusal(call["input"]["summary"]))
+        self.assertIn("3 local commits were not on the remote branch", call["input"]["summary"])
+        self.assertNotIn(target, call["input"]["summary"])
+        self.assertIn(target, call["input"]["details"])
+        one = workspace.rescue_note({"commits": 1, "branch": target}, "ENG-186", branch)
+        self.assertIn("1 local commit was", one["input"]["summary"])
+        self.assertIsNone(notes.refusal(one["input"]["summary"]))
+        failed = workspace.rescue_note({"commits": 2, "branch": target, "failed": True,
+                                        "error": "could not push"}, "ENG-186", branch)
+        self.assertIsNone(notes.refusal(failed["input"]["summary"]))
+        self.assertIn("could not be saved", failed["input"]["summary"])
+        self.assertIn("could not push", failed["input"]["details"])
+        self.assertIsNone(workspace.rescue_note({"commits": 1, "branch": target}, "", branch),
+                          "no issue named, no comment")
 
     def test_turn_env_hands_the_token_over_without_a_prompt(self):
         lane = self.lanes / "lane1"

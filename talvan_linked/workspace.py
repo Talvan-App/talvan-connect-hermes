@@ -9,6 +9,9 @@ seat's branch prefix. This module turns that into something a Hermes turn can ac
 - **A branch.** A new branch off the default branch (``<branch_prefix><issue>-<run tail>``), or
   the branch a resumed wake already owns (``wake.workspace.branch``). The working tree is reset
   only for a new branch, never for a resumed one.
+- **A rescue.** A resumed lane that holds commits only on this machine gets them pushed to
+  ``wip/<branch>-rescue-<UTC date>`` before the branch is reset to the remote (ENG-117). When
+  that push fails the lane is left untouched and :class:`RescueError` stops the run.
 - **The token.** Passed to the turn as ``TALVAN_GITHUB_TOKEN`` / ``GH_TOKEN`` / ``GITHUB_TOKEN``
   and through a small askpass script, so plain ``git push`` and ``gh pr create`` work without the
   token ever appearing in the prompt, in a command line, or in the transcript.
@@ -33,6 +36,20 @@ _ISSUE_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9})-(\d{1,6})\b")
 
 class WorkspaceError(RuntimeError):
     """A lane or branch could not be prepared. The caller logs it and runs without one."""
+
+
+class RescueError(WorkspaceError):
+    """A resumed lane holds local commits that could not be saved to a rescue branch.
+
+    Nothing was touched: the lane still holds its commits, so the run stops here and the
+    issue is told why (ENG-117).
+    """
+
+    def __init__(self, message: str, *, commits: int = 0, branch: str = "", target: str = ""):
+        super().__init__(message)
+        self.commits = commits
+        self.branch = branch
+        self.target = target
 
 
 @dataclass
@@ -116,6 +133,99 @@ def branch_name(prefix: str, run: str, task: str = "", title: str = "") -> str:
     return f"{pre}{name}"
 
 
+def utc_date(when: Optional[float] = None) -> str:
+    """The UTC date written into a rescue branch name: ``2026-12-28``."""
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() if when is None else when))
+
+
+def rescue_branch(branch: str, when: Optional[float] = None) -> str:
+    """Where a resumed lane's local-only commits are saved before it is reset (ENG-117)."""
+    return f"wip/{branch}-rescue-{utc_date(when)}"
+
+
+def issue_identifier(task: str = "", title: str = "") -> str:
+    """The issue key as Tracker writes it: ``ENG-117``, or empty."""
+    for text in (task, title):
+        m = _ISSUE_RE.search(text or "")
+        if m:
+            return m.group(0)
+    return ""
+
+
+def rescue_note(rescue: dict, issue: str = "", branch: str = "") -> Optional[dict]:
+    """The one-line note on the issue after a resume had to save local commits (ENG-117).
+
+    A tracker comment call for the run's step. The prose is one plain sentence pair with no
+    identifiers; branch names and the rest belong in ``details`` (Talvan's own note rule).
+    Returns None when the session names no issue.
+    """
+    if not issue:
+        return None
+    n = int(rescue.get("commits") or 0)
+    saved = str(rescue.get("branch") or "")
+    if rescue.get("failed"):
+        summary = ("Could not resume the saved work: the local commits could not be saved to a "
+                   "rescue branch. The worktree was left as it is and nothing has run.")
+        details = "\n".join(filter(None, [
+            f"branch: {branch}",
+            f"local commits not on origin: {n}",
+            f"rescue branch tried: {saved}",
+            f"push error: {str(rescue.get('error') or '')[:300]}",
+            "The worktree is untouched; the run stopped here.",
+        ]))
+        why = "Say on the issue that local commits could not be saved and the run stopped"
+    else:
+        if n == 1:
+            summary = ("Could not resume the saved work: 1 local commit was not on the remote "
+                       "branch. It was saved to a rescue branch, and this run starts again from "
+                       "the branch.")
+        else:
+            summary = (f"Could not resume the saved work: {n} local commits were not on the "
+                       "remote branch. They were saved to a rescue branch, and this run starts "
+                       "again from the branch.")
+        details = "\n".join(filter(None, [
+            f"branch: {branch}",
+            f"local commits not on origin: {n}",
+            f"saved to: {saved} (git push origin HEAD:refs/heads/{saved})",
+            f"the lane was reset to origin/{branch} and the run carried on",
+        ]))
+        why = ("Say on the issue that local commits were saved to a rescue branch and "
+               "the run carried on")
+    return {"name": "tracker_comment_issue",
+            "input": {"issue": issue, "summary": summary, "details": details},
+            "why": why[:200]}
+
+
+def _local_only_commits(lane: Path, branch: str, env: dict) -> int:
+    """Commits on the lane's HEAD that origin does not have for this branch."""
+    remote_ref = f"origin/{branch}"
+    try:
+        _git(lane, ["rev-parse", "--verify", "--quiet", remote_ref], env)
+    except WorkspaceError:
+        # The branch was never pushed: whatever no remote holds is local-only.
+        return int(_git(lane, ["rev-list", "--count", "HEAD", "--not", "--remotes"], env) or "0")
+    return int(_git(lane, ["rev-list", "--count", f"{remote_ref}..HEAD"], env) or "0")
+
+
+def _save_rescued(lane: Path, branch: str, env: dict,
+                  when: Optional[float] = None) -> Optional[dict]:
+    """Push local-only commits to a rescue branch before a resumed lane is reset (ENG-117).
+
+    Returns ``{"commits": n, "branch": "wip/<branch>-rescue-<date>"}``, or None when there is
+    nothing local. A refused push raises :class:`RescueError` and leaves the lane as it is.
+    """
+    count = _local_only_commits(lane, branch, env)
+    if count <= 0:
+        return None
+    target = rescue_branch(branch, when)
+    try:
+        _git(lane, ["push", "origin", f"HEAD:refs/heads/{target}"], env)
+    except WorkspaceError as exc:
+        raise RescueError(f"could not save {count} local commit(s) to {target}: {exc}",
+                          commits=count, branch=branch, target=target) from exc
+    return {"commits": count, "branch": target}
+
+
 def _askpass(lanes_dir: Path) -> Path:
     """The helper git calls for the token; it reads it from the turn's environment."""
     path = lanes_dir / ".talvan-askpass.sh"
@@ -191,6 +301,7 @@ def prepare(lane_path: Path, github: dict, *, resume: bool = False,
     prefix = str(github.get("branch_prefix") or "")
     prev_branch = str((prev_workspace or {}).get("branch") or "").strip()
     branch = ""
+    rescue: Optional[dict] = None
     if resume and prev_branch:
         # The wake owns this branch: keep its commits and any uncommitted work in the lane.
         try:
@@ -198,8 +309,19 @@ def prepare(lane_path: Path, github: dict, *, resume: bool = False,
                 _git(lane_path, ["fetch", "origin", prev_branch, "--quiet"], env)
             except WorkspaceError:
                 pass
+            try:
+                _git(lane_path, ["rev-parse", "--verify", "--quiet", f"origin/{prev_branch}"], env)
+                remote = True
+            except WorkspaceError:
+                remote = False
+            # Local-only commits are pushed to a rescue branch before the reset below drops
+            # them; a refused push stops the run with the lane left exactly as it is (ENG-117).
+            saved = _save_rescued(lane_path, prev_branch, env) if remote else None
             _git(lane_path, ["checkout", "-B", prev_branch, f"origin/{prev_branch}"], env)
             branch = prev_branch
+            rescue = saved
+        except RescueError:
+            raise
         except WorkspaceError:
             try:
                 _git(lane_path, ["checkout", "-B", prev_branch], env)
@@ -214,7 +336,10 @@ def prepare(lane_path: Path, github: dict, *, resume: bool = False,
         _git(lane_path, ["clean", "-fdq"], env)
         _git(lane_path, ["checkout", "-B", branch, default], env)
     host = str(getattr(settings, "workspace_host", "") or "").strip() or socket.gethostname()
-    return {"host": host, "branch": branch, "worktree": str(lane_path)}
+    ws = {"host": host, "branch": branch, "worktree": str(lane_path)}
+    if rescue:
+        ws["rescue"] = rescue
+    return ws
 
 
 def turn_env(github: dict, ws: dict, lane_path: Path) -> dict:

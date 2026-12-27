@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.11.2 — 2026-12-28
+
+A resumed lane that holds commits only on this machine saves them before it starts again (ENG-117).
+
+- **Rescue before reset**: when a resumed wake resets the lane to `origin/<branch>`, commits
+  that origin does not have are first pushed to `wip/<branch>-rescue-<UTC date>`, so work a
+  failed run left behind is never dropped silently. The workspace record carries
+  `rescue: {commits, branch}`.
+- **One line on the issue**: the run posts one step with a `tracker_comment_issue` call saying
+  how many local commits were saved and that it starts from the branch; branch names go in
+  `details`, so the note passes Talvan's word rule.
+- **Refused rescue push stops**: if the push fails (no token, no network) the lane is left
+  untouched, the run stops with the reason, and the issue is told the same way.
+- Branch names already end in the run id's tail (`branch_name` uses `run[-8:]`), so each run
+  of an issue gets its own branch and worktree. Tests: the rescue, the refused push, a fresh
+  branch resetting, and the note text against the note rule.
+
 ## 0.11.0 — 2026-12-23
 
 Coding runs without a run GitHub token still get a lane and their own branch (the fallback path).

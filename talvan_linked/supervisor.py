@@ -1486,6 +1486,28 @@ class Seat:
             log.debug("end %s with an error: %s", run, stop.message)
             return False
 
+    def _rescue_step(self, run: str, ctx: dict, session: dict, rescue: dict,
+                     branch: str) -> Optional[dict]:
+        """Say on the issue, in one step of this run, what a resume had to save (ENG-117).
+
+        The step carries one ``tracker_comment_issue`` call that Talvan runs for the run; no
+        model turn is spent. Returns the step's answer, or None when the session names no issue.
+        """
+        issue = workspace_mod.issue_identifier(str(ctx.get("task") or ""),
+                                               str(session.get("title") or ""))
+        call = workspace_mod.rescue_note(rescue, issue, branch)
+        if not call:
+            return None
+        step_no = int(session.get("steps") or 0) + 1
+        out = self.client.step(run, step_no, "", [call])  # type: ignore[union-attr]
+        self.status.bump("steps")
+        self.status.update_run(run, last_step_at=now_iso(),
+                               session_state=out.get("state") or "working")
+        record("workspace.rescued", run=run, step=step_no, commits=rescue.get("commits"),
+               branch=rescue.get("branch"), failed=bool(rescue.get("failed")),
+               results=_slim_results(out.get("results")))
+        return out
+
     def _refuse(self, run: str, ctx: dict, session: dict, refusal: dict) -> None:
         """A wake from someone who is not the owner: nothing runs, and nobody is left guessing.
 
@@ -1613,6 +1635,47 @@ class Seat:
                                    next="Talvan: link the repo to the issue's team, press "
                                         "Protect main, and give the app Contents: write and "
                                         "Administration: write")
+                        rescue = ws.get("rescue") or {}
+                        if rescue and on_issue:
+                            try:
+                                out = self._rescue_step(run, ctx, session, rescue,
+                                                        str(ws.get("branch") or ""))
+                                if out is not None:
+                                    session = {**session,
+                                               "steps": int(session.get("steps") or 0) + 1}
+                                    steps = max(steps, 1)
+                                    posted = True
+                            except TalvanError as exc:
+                                log.warning("run %s: could not note the rescue on the issue: %s",
+                                            run, exc.message)
+                    except workspace_mod.RescueError as exc:
+                        # Local commits live only on this machine and could not be saved: stop,
+                        # leave the lane as it is, and say so on the issue (ENG-117).
+                        log.warning("run %s: could not save local commits: %s", run, exc)
+                        record("workspace.rescue_failed", run=run, commits=exc.commits,
+                               branch=exc.branch, target=exc.target, error=str(exc)[:300])
+                        if on_issue:
+                            try:
+                                out = self._rescue_step(
+                                    run, ctx, session,
+                                    {"commits": exc.commits, "branch": exc.target,
+                                     "failed": True, "error": str(exc)},
+                                    exc.branch)
+                                if out is not None:
+                                    posted = True
+                            except TalvanError as note_err:
+                                log.warning("run %s: could not note the unsaved commits: %s",
+                                            run, note_err.message)
+                        lane.release()
+                        lane = None
+                        try:
+                            self.client.end(run, error=str(exc)[:400])  # type: ignore[union-attr]
+                        except TalvanError as stop:
+                            log.warning("run %s: end after the failed rescue: %s",
+                                        run, stop.message)
+                        session_state = "failed"
+                        ended_early = True
+                        return
                     except workspace_mod.WorkspaceError as exc:
                         log.warning("run %s: workspace not ready: %s", run, exc)
                         record("workspace.failed", run=run, error=str(exc)[:300])
