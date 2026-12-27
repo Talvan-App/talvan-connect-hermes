@@ -315,9 +315,11 @@ workstation:
   A new branch starts clean; a resumed lane keeps its uncommitted work. The tail of the run id
   (`run[-8:]`) makes the branch unique per run, not per day.
 - **Rescue**: before a resumed lane is reset to `origin/<branch>`, commits only on this
-  machine are pushed to `wip/<branch>-rescue-<UTC date>` (ENG-117). One step then tells the
-  issue how many were saved and that the run starts again from the branch. If that push fails,
-  the lane is left untouched and the run stops with the reason on the issue.
+  machine are pushed to `wip/<branch>-rescue-<UTC date>-<run tail>` (ENG-117). Each rescue
+  takes its own name and never overwrites one origin already holds, so a second rescue of the
+  same branch on the same day keeps both. One step then tells the issue how many were saved and
+  that the run starts again from the branch. If that push fails, the lane is left untouched and
+  the run stops with the reason on the issue.
 - **Token**: the run's GitHub installation token goes to the turn as `TALVAN_GITHUB_TOKEN`
   (also `GH_TOKEN` / `GITHUB_TOKEN` for `gh`) plus a private askpass script, so plain
   `git push origin <branch>` and `gh pr create` work. It is never printed in the brief.

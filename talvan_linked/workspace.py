@@ -10,8 +10,10 @@ seat's branch prefix. This module turns that into something a Hermes turn can ac
   the branch a resumed wake already owns (``wake.workspace.branch``). The working tree is reset
   only for a new branch, never for a resumed one.
 - **A rescue.** A resumed lane that holds commits only on this machine gets them pushed to
-  ``wip/<branch>-rescue-<UTC date>`` before the branch is reset to the remote (ENG-117). When
-  that push fails the lane is left untouched and :class:`RescueError` stops the run.
+  ``wip/<branch>-rescue-<UTC date>-<run tail>`` before the branch is reset to the remote
+  (ENG-117). Every rescue gets its own name and never overwrites one origin already holds, so
+  a second rescue of the same branch on the same day survives too. When the push fails the lane
+  is left untouched and :class:`RescueError` stops the run.
 - **The token.** Passed to the turn as ``TALVAN_GITHUB_TOKEN`` / ``GH_TOKEN`` / ``GITHUB_TOKEN``
   and through a small askpass script, so plain ``git push`` and ``gh pr create`` work without the
   token ever appearing in the prompt, in a command line, or in the transcript.
@@ -138,9 +140,22 @@ def utc_date(when: Optional[float] = None) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(time.time() if when is None else when))
 
 
-def rescue_branch(branch: str, when: Optional[float] = None) -> str:
-    """Where a resumed lane's local-only commits are saved before it is reset (ENG-117)."""
-    return f"wip/{branch}-rescue-{utc_date(when)}"
+def rescue_branch(branch: str, when: Optional[float] = None, run: str = "",
+                  attempt: int = 0) -> str:
+    """Where a resumed lane's local-only commits are saved before it is reset (ENG-117).
+
+    ``wip/<branch>-rescue-<UTC date>-<run tail>``: the tail of the run doing the rescue, so two
+    rescues of one branch on one day never meet on one name (the second push would be refused
+    as non-fast-forward, and every retry would fail the same way until the date rolled over).
+    ``attempt`` > 0 adds ``-2``, ``-3``... when even that name is already taken on origin.
+    """
+    tail = re.sub(r"[^a-z0-9]+", "", str(run or "").lower())[-8:]
+    name = f"wip/{branch}-rescue-{utc_date(when)}"
+    if tail:
+        name += f"-{tail}"
+    if attempt > 0:
+        name += f"-{attempt + 1}"
+    return name
 
 
 def issue_identifier(task: str = "", title: str = "") -> str:
@@ -207,23 +222,49 @@ def _local_only_commits(lane: Path, branch: str, env: dict) -> int:
     return int(_git(lane, ["rev-list", "--count", f"{remote_ref}..HEAD"], env) or "0")
 
 
-def _save_rescued(lane: Path, branch: str, env: dict,
-                  when: Optional[float] = None) -> Optional[dict]:
+def _remote_head(lane: Path, ref: str, env: dict) -> str:
+    """The commit origin holds for ``ref``, or empty when it has no such ref or cannot be asked."""
+    try:
+        out = _git(lane, ["ls-remote", "--heads", "origin", f"refs/heads/{ref}"], env)
+    except WorkspaceError:
+        return ""
+    parts = out.split()
+    return parts[0] if parts else ""
+
+
+def _save_rescued(lane: Path, branch: str, env: dict, when: Optional[float] = None,
+                  run: str = "", attempts: int = 4) -> Optional[dict]:
     """Push local-only commits to a rescue branch before a resumed lane is reset (ENG-117).
 
-    Returns ``{"commits": n, "branch": "wip/<branch>-rescue-<date>"}``, or None when there is
-    nothing local. A refused push raises :class:`RescueError` and leaves the lane as it is.
+    Returns ``{"commits": n, "branch": "wip/<branch>-rescue-<date>-<run tail>"}``, or None when
+    there is nothing local. A name origin already holds is left to the rescue that took it and
+    the next name is tried (up to ``attempts``), so no rescue ever overwrites an earlier one. A
+    push refused for any other reason raises :class:`RescueError` and leaves the lane as it is.
     """
     count = _local_only_commits(lane, branch, env)
     if count <= 0:
         return None
-    target = rescue_branch(branch, when)
-    try:
-        _git(lane, ["push", "origin", f"HEAD:refs/heads/{target}"], env)
-    except WorkspaceError as exc:
-        raise RescueError(f"could not save {count} local commit(s) to {target}: {exc}",
-                          commits=count, branch=branch, target=target) from exc
-    return {"commits": count, "branch": target}
+    head = _git(lane, ["rev-parse", "HEAD"], env)
+    tries = max(1, int(attempts))
+    for attempt in range(tries):
+        target = rescue_branch(branch, when, run, attempt)
+        held = _remote_head(lane, target, env)
+        if held:
+            if held == head:
+                return {"commits": count, "branch": target}  # an earlier try already saved this
+            continue  # another rescue owns this name; it keeps its commits
+        try:
+            _git(lane, ["push", "origin", f"HEAD:refs/heads/{target}"], env)
+        except WorkspaceError as exc:
+            if _remote_head(lane, target, env):
+                continue  # taken between the check and the push: on to the next name
+            raise RescueError(f"could not save {count} local commit(s) to {target}: {exc}",
+                              commits=count, branch=branch, target=target) from exc
+        return {"commits": count, "branch": target}
+    raise RescueError(
+        f"could not save {count} local commit(s): every rescue name for {branch} was already "
+        f"taken on origin (tried {tries})",
+        commits=count, branch=branch, target=rescue_branch(branch, when, run))
 
 
 def _askpass(lanes_dir: Path) -> Path:
@@ -316,7 +357,8 @@ def prepare(lane_path: Path, github: dict, *, resume: bool = False,
                 remote = False
             # Local-only commits are pushed to a rescue branch before the reset below drops
             # them; a refused push stops the run with the lane left exactly as it is (ENG-117).
-            saved = _save_rescued(lane_path, prev_branch, env) if remote else None
+            # The rescue is named for this run, so a second rescue of the branch keeps the first.
+            saved = _save_rescued(lane_path, prev_branch, env, run=run) if remote else None
             _git(lane_path, ["checkout", "-B", prev_branch, f"origin/{prev_branch}"], env)
             branch = prev_branch
             rescue = saved

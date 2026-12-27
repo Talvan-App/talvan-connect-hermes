@@ -139,8 +139,9 @@ class Workspace(unittest.TestCase):
         lane, ws, branch = self._lane_with_a_local_commit()
         local_head = git(lane, "rev-parse", "HEAD").stdout.strip()
         ws2 = workspace.prepare(lane, self.github, resume=True, prev_workspace=ws,
-                                run="agr_def", task="ENG-186: flaky bench", settings=Settings())
-        target = f"wip/{branch}-rescue-{workspace.utc_date()}"
+                                run="agr_01a2b987f1c97338858dcb20a045ff4e",
+                                task="ENG-186: flaky bench", settings=Settings())
+        target = f"wip/{branch}-rescue-{workspace.utc_date()}-a045ff4e"
         self.assertEqual(ws2.get("rescue"), {"commits": 1, "branch": target})
         # the commits are on the remote under the rescue branch...
         saved = git(self.root / "origin.git", "rev-parse", "--verify", f"refs/heads/{target}")
@@ -161,17 +162,89 @@ class Workspace(unittest.TestCase):
         hook.chmod(0o755)
         with self.assertRaises(workspace.RescueError) as caught:
             workspace.prepare(lane, self.github, resume=True, prev_workspace=ws,
-                              run="agr_def", task="ENG-186: flaky bench", settings=Settings())
+                              run="agr_01a2b9000000000000000000deadbeef",
+                              task="ENG-186: flaky bench", settings=Settings())
         err = caught.exception
         self.assertEqual(err.commits, 1)
         self.assertEqual(err.branch, branch)
-        self.assertEqual(err.target, f"wip/{branch}-rescue-{workspace.utc_date()}")
+        self.assertEqual(err.target, f"wip/{branch}-rescue-{workspace.utc_date()}-deadbeef")
         # the lane is exactly as it was: same commit, the work still there, nothing pushed
         self.assertEqual(git(lane, "rev-parse", "HEAD").stdout.strip(), head)
         self.assertEqual(git(lane, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), branch)
         self.assertTrue((lane / "WIP.txt").exists())
-        self.assertEqual(git(self.root / "origin.git", "branch", "--list", "wip/*").stdout.strip(),
-                         "")
+        self.assertEqual(git(self.root / "origin.git", "for-each-ref", "--format=%(refname:short)",
+                             "refs/heads/wip").stdout.strip(), "")
+
+    def _another_local_commit(self, lane, text):
+        (lane / "WIP.txt").write_text(text)
+        git(lane, "add", "WIP.txt")
+        made = git(lane, "commit", "-q", "-m", text.strip())
+        self.assertEqual(made.returncode, 0, made.stderr)
+        return git(lane, "rev-parse", "HEAD").stdout.strip()
+
+    def test_the_rescue_name_carries_the_date_and_the_rescuing_run(self):
+        branch = "seat/patch/eng-186-23456789"
+        when = 1797120000.0
+        date = workspace.utc_date(when)
+        self.assertEqual(
+            workspace.rescue_branch(branch, when, "agr_01a2b987f1c97338858dcb20a045ff4e"),
+            f"wip/{branch}-rescue-{date}-a045ff4e", "the rescuing run's tail, as branch_name takes it")
+        self.assertEqual(workspace.rescue_branch(branch, when), f"wip/{branch}-rescue-{date}",
+                         "no run named: the date alone")
+        self.assertEqual(workspace.rescue_branch(branch, when, "agr_1", attempt=1),
+                         f"wip/{branch}-rescue-{date}-agr1-2", "a taken name gets the next number")
+
+    def test_a_second_rescue_of_one_branch_on_one_day_gets_its_own_name(self):
+        lane, ws, branch = self._lane_with_a_local_commit()
+        first_head = git(lane, "rev-parse", "HEAD").stdout.strip()
+        date = workspace.utc_date()
+        ws2 = workspace.prepare(lane, self.github, resume=True, prev_workspace=ws,
+                                run="agr_01a2b987f1c97338858dcb20a045ff4e",
+                                task="ENG-186: flaky bench", settings=Settings())
+        first = f"wip/{branch}-rescue-{date}-a045ff4e"
+        self.assertEqual(ws2.get("rescue"), {"commits": 1, "branch": first})
+        # The lane diverges again the same day and another run resumes it: its own name.
+        second_head = self._another_local_commit(lane, "more local work\n")
+        ws3 = workspace.prepare(lane, self.github, resume=True, prev_workspace=ws2,
+                                run="agr_01a2b9000000000000000000bbbbbbbb",
+                                task="ENG-186: flaky bench", settings=Settings())
+        second = f"wip/{branch}-rescue-{date}-bbbbbbbb"
+        self.assertEqual(ws3.get("rescue"), {"commits": 1, "branch": second})
+        origin = self.root / "origin.git"
+        self.assertEqual(git(origin, "rev-parse", "--verify", f"refs/heads/{first}").stdout.strip(),
+                         first_head, "the first rescue keeps its own commits")
+        self.assertEqual(git(origin, "rev-parse", "--verify", f"refs/heads/{second}").stdout.strip(),
+                         second_head, "the second rescue holds the later commit")
+        self.assertEqual(git(lane, "rev-parse", "HEAD").stdout.strip(),
+                         git(lane, "rev-parse", f"origin/{branch}").stdout.strip(),
+                         "the lane is back on the branch")
+
+    def test_a_rescue_never_overwrites_a_name_origin_already_holds(self):
+        lane, ws, branch = self._lane_with_a_local_commit()
+        first_head = git(lane, "rev-parse", "HEAD").stdout.strip()
+        date = workspace.utc_date()
+        taken = f"wip/{branch}-rescue-{date}"
+        # No run named, so both rescues want the same name on the same day.
+        ws2 = workspace.prepare(lane, self.github, resume=True, prev_workspace=ws, run="",
+                                task="ENG-186: flaky bench", settings=Settings())
+        self.assertEqual(ws2.get("rescue"), {"commits": 1, "branch": taken})
+        second_head = self._another_local_commit(lane, "more local work\n")
+        ws3 = workspace.prepare(lane, self.github, resume=True, prev_workspace=ws2, run="",
+                                task="ENG-186: flaky bench", settings=Settings())
+        self.assertEqual(ws3.get("rescue"), {"commits": 1, "branch": f"{taken}-2"})
+        origin = self.root / "origin.git"
+        self.assertEqual(git(origin, "rev-parse", "--verify", f"refs/heads/{taken}").stdout.strip(),
+                         first_head, "the first rescue is not overwritten")
+        self.assertEqual(git(origin, "rev-parse", "--verify", f"refs/heads/{taken}-2").stdout.strip(),
+                         second_head)
+        # A rescue repeated for commits origin already holds under that name is done, not refused.
+        git(lane, "reset", "-q", "--hard", first_head)
+        env = workspace.git_env(self.github, self.lanes)
+        again = workspace._save_rescued(lane, branch, env, run="")
+        self.assertEqual(again, {"commits": 1, "branch": taken})
+        self.assertEqual(
+            git(origin, "for-each-ref", "--format=%(refname:short)", "refs/heads/wip").stdout.split(),
+            [taken, f"{taken}-2"], "no third name for a rescue already on origin")
 
     def test_a_fresh_branch_still_resets_the_lane_without_a_rescue(self):
         lane = self.lanes / "lane1"
@@ -184,8 +257,8 @@ class Workspace(unittest.TestCase):
         self.assertFalse((lane / "stale.txt").exists(), "a fresh branch starts clean")
         self.assertEqual(git(lane, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(),
                          ws["branch"])
-        self.assertEqual(git(self.root / "origin.git", "branch", "--list", "wip/*").stdout.strip(),
-                         "")
+        self.assertEqual(git(self.root / "origin.git", "for-each-ref", "--format=%(refname:short)",
+                             "refs/heads/wip").stdout.strip(), "")
 
     def test_the_rescue_note_passes_the_note_rule_and_keeps_names_in_details(self):
         from talvan_linked import notes  # noqa: E402
