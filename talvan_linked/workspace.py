@@ -160,7 +160,7 @@ def git_env(github: dict, lanes_dir: Path) -> dict:
     return env
 
 
-_GITHUB_TOKEN_LINE = re.compile(r"^\s*(?:export\s+)?(GH_TOKEN|GITHUB_TOKEN)\s*=")
+_GITHUB_TOKEN_LINE = re.compile(r"^\s*(?:export\s+)?(GH_TOKEN|GITHUB_TOKEN|TALVAN_GITHUB_TOKEN)\s*=")
 
 
 def profile_env_file(env: Optional[dict] = None) -> Path:
@@ -174,7 +174,7 @@ def profile_env_file(env: Optional[dict] = None) -> Path:
 
 
 def shadowed_github_token(env_file: Path) -> Optional[tuple[str, int]]:
-    """The ``GH_TOKEN`` / ``GITHUB_TOKEN`` assignment in ``env_file`` as ``(name, line)``, or None.
+    """The GitHub token assignment in ``env_file`` as ``(name, line)``, or None.
 
     Hermes writes every key in the profile's ``.env`` over the environment it started with
     (``hermes_cli.config.reload_env``: a deliberate ``.env`` edit beats a value inherited from the
@@ -182,7 +182,8 @@ def shadowed_github_token(env_file: Path) -> Optional[tuple[str, int]]:
     a line replaces the run's installation token inside the turn: ``gh pr create`` opens the pull
     request as the person, and under a last-pusher approval rule they can never approve it
     themselves (ENG-228). An empty value counts: it still replaces the run's token, with nothing.
-    A commented-out line is not an assignment.
+    A commented-out line is not an assignment. ``TALVAN_GITHUB_TOKEN`` counts too: the askpass
+    script reads it for git pushes.
     """
     try:
         lines = env_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()

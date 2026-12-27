@@ -29,6 +29,17 @@ class TokenShadowWarning(unittest.TestCase):
             self.assertIn("refuses such a run", warning)
             self.assertIn("delete or comment out", warning.lower())
             self.assertNotIn("ghp_mine", warning)
+            env_file.write_text("TALVAN_GITHUB_TOKEN=ghp_mine\n", encoding="utf-8")
+            self.assertIn("sets TALVAN_GITHUB_TOKEN", token_shadow_warning(env_file))
+
+    def test_a_seat_without_coding_lanes_is_not_told_it_refuses_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("GH_TOKEN=ghp_mine\n", encoding="utf-8")
+            warning = token_shadow_warning(env_file, coding=False)
+            self.assertIn(f"{env_file}:1 sets GH_TOKEN", warning)
+            self.assertNotIn("refuses such a run", warning)
+            self.assertNotIn("ghp_mine", warning)
 
 
 class GateWarnings(unittest.TestCase):

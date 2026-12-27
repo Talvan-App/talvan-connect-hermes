@@ -27,6 +27,7 @@ def git(cwd, *args):
 def seed_origin(origin: Path) -> None:
     """A bare origin with one commit on ``main``, as a lane's remote."""
     subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+    subprocess.run(["git", "-C", str(origin), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
     seed = origin.parent / "seed"
     subprocess.run(["git", "clone", "-q", str(origin), str(seed)], check=True)
     for k, v in (("user.name", "Test"), ("user.email", "test@example.com")):
@@ -162,7 +163,10 @@ class Workspace(unittest.TestCase):
         self.assertEqual(workspace.shadowed_github_token(env), ("GH_TOKEN", 1),
                          "an empty value still replaces the run token, with nothing")
         env.write_text("GITHUB_TOKEN_EXTRA=noise\n", encoding="utf-8")
-        self.assertIsNone(workspace.shadowed_github_token(env), "only the two names gh reads")
+        self.assertIsNone(workspace.shadowed_github_token(env), "only the names the seat uses")
+        env.write_text("export TALVAN_GITHUB_TOKEN=ghp_mine\n", encoding="utf-8")
+        self.assertEqual(workspace.shadowed_github_token(env), ("TALVAN_GITHUB_TOKEN", 1),
+                         "the askpass script reads TALVAN_GITHUB_TOKEN for git pushes")
         env.unlink()
         self.assertIsNone(workspace.shadowed_github_token(env), "no .env, no shadow")
 
@@ -249,6 +253,39 @@ class TokenShadowThroughTheSeat(GateCase):
         self.assertIsNotNone(lane, "the lane went back to the pool")
         if lane is not None:
             lane.release()
+
+    def test_a_refused_run_whose_ending_fails_is_retried_with_the_reason(self):
+        # Graphify on PR 31: when the refusal's end call failed, neither ended_early nor finished
+        # was set and the finally closed the run with a plain end, as if it had answered.
+        (self.home / ".env").write_text("GH_TOKEN=ghp_mine\n", encoding="utf-8")
+        self.mock.queue_session("ENG-228: open the pull request")
+        self.mock.contexts["ags_test"]["github"] = self.github()
+        self.answers("This must never be produced.")
+        self.mock.end_failures = 1
+
+        self.seat(lanes_dir=str(self.lanes)).run_forever(once=True)
+
+        self.assertEqual(len(self.mock.ended_bodies), 2, "refused once, then retried")
+        for body in self.mock.ended_bodies:
+            self.assertIn("GH_TOKEN", body.get("error") or "", "every end carries the reason")
+        self.assertEqual(self.mock.session["state"], "failed")
+        self.assertEqual(self.briefs(), "")
+
+    def test_a_refused_run_whose_retry_fails_stays_open_never_answered(self):
+        (self.home / ".env").write_text("GH_TOKEN=ghp_mine\n", encoding="utf-8")
+        self.mock.queue_session("ENG-228: open the pull request")
+        self.mock.contexts["ags_test"]["github"] = self.github()
+        self.answers("This must never be produced.")
+        self.mock.end_failures = 2
+
+        self.seat(lanes_dir=str(self.lanes)).run_forever(once=True)
+
+        self.assertEqual(len(self.mock.ended_bodies), 2, "the finally retried with the reason")
+        for body in self.mock.ended_bodies:
+            self.assertIn("GH_TOKEN", body.get("error") or "",
+                          "a plain end here would read as answered")
+        self.assertNotIn(self.mock.session["state"], ("done", "answered"),
+                         "the run is left open for Talvan to fail it")
 
     def test_without_a_run_token_the_env_line_is_the_machines_own_credential(self):
         (self.home / ".env").write_text("GH_TOKEN=ghp_mine\n", encoding="utf-8")

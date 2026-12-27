@@ -709,17 +709,22 @@ def gate_warnings(settings) -> list[str]:
     return warnings
 
 
-def token_shadow_warning(env_file: Path) -> Optional[str]:
+def token_shadow_warning(env_file: Path, coding: bool = True) -> Optional[str]:
     """A GitHub token in the profile's ``.env``, which would replace a coding run's own (ENG-228).
 
     Hermes loads that file over the turn's environment, so the run's pull requests would be
-    opened as the person, who could then never approve them. The seat refuses such a run; this
-    says so before one is lost.
+    opened as the person, who could then never approve them. On a coding seat (a ``lanes_dir``
+    set) the seat refuses such a run; this says so before one is lost. Without coding lanes the
+    line shadows nothing, so only the fact is stated.
     """
     shadow = workspace.shadowed_github_token(env_file)
     if shadow is None:
         return None
     name, number = shadow
+    if not coding:
+        return (f"{env_file}:{number} sets {name}: a coding run's pull requests would be opened "
+                f"as you, and you could never approve them. Fix: delete or comment out the "
+                f"{name} line if this seat runs coding lanes.")
     return (f"{env_file}:{number} sets {name}: Hermes loads the profile's .env over the turn's "
             "environment, so a coding run's pull requests would be opened as you, and you could "
             f"never approve them. The seat refuses such a run. Fix: delete or comment out the "
@@ -772,7 +777,7 @@ def diagnose(turn_check: bool = False) -> dict:
             report["seat"] = {"error": f"unreachable: {exc.message}"}
             report["problems"] += 1
 
-    shadow = token_shadow_warning(workspace.profile_env_file())
+    shadow = token_shadow_warning(workspace.profile_env_file(), coding=bool(settings.lanes_dir))
     if shadow:
         report["warnings"].append(shadow)
         if settings.lanes_dir:
