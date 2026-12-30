@@ -57,6 +57,7 @@ Then open Talvan and message the agent. Nothing needs a config file.
 | `hermes talvan pending` | asks from other people that did not run |
 | `hermes talvan ask -p "…"` | start work from this machine |
 | `hermes talvan start` / `stop` / `restart` | the background service |
+| `hermes talvan clean` | free throwaway folders and idle lane caches an older run left, and say how much it freed |
 | `hermes talvan doctor` | a full check, with a fix line for each problem |
 
 `hermes talvan` with no command is the one to remember: it answers "is it
@@ -286,6 +287,7 @@ change the turn's task, its rules or what it may send.
 | --- | --- |
 | `hermes talvan status` | state, run, task, last wake/step/heartbeat, boot agent |
 | `hermes talvan doctor` | token + where it lives, the seat and machine, turn argv, supervisor, boot agent, gate warnings (`--json` for a bug report) |
+| `hermes talvan clean` | free leftover throwaway Hermes homes and idle lane build caches (`--dry-run` lists them) |
 | `hermes talvan run` | foreground supervisor (`--once`, `--wait`, `-v`) |
 | `hermes talvan token` | store the `tvr_` token (hidden prompt; `--stdin` for scripts) |
 | `hermes talvan ask` | start a run from this machine |
@@ -434,6 +436,7 @@ through the credential route.
 | Revoked token | `401/403` parks the seat with a loud log line; re-link and `hermes talvan token` |
 | Stop/steer | `/heartbeat` answers `cancel`/`steers`; a cancel kills the running turn and gives the run back |
 | No token yet | the supervisor parks and re-checks every 60 s, so pasting one starts it without a restart |
+| Full disk | a turn that cannot write its brief says why and names `hermes talvan clean` instead of dying silently; the seat sweeps old throwaway homes and idle lane caches at start and before a turn while under 20 GB free |
 | Event log | `events.jsonl` rotates at 2 MB and keeps one backup, so a long-lived seat cannot fill a disk |
 
 ## Tests

@@ -11,19 +11,20 @@ import sys
 import time
 
 from . import boot, guide, secrets, supervisor
+from . import disk
 from .config import load_settings
 from .protocol import Client, Refused, TalvanError
 
 COMMANDS = ("connect", "setup", "status", "doctor", "start", "stop", "restart", "run", "token",
             "install-boot", "uninstall-boot", "boot", "logs", "runs", "receipt", "issue",
-            "issues", "pending", "events", "ask", "drafts")
+            "issues", "pending", "events", "ask", "drafts", "clean")
 
 
 def setup(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("command", nargs="?", default="status", choices=COMMANDS,
                         help="connect · setup · status (default) · doctor · start · stop · restart · run · token · "
                              "install-boot · uninstall-boot · boot · logs · runs · receipt · issue · "
-                             "issues · pending · events · ask · drafts")
+                             "issues · pending · events · ask · drafts · clean")
     parser.add_argument("--once", action="store_true", help="run: claim at most one wake, then exit")
     parser.add_argument("--wait", type=int, default=None, help="run: long-poll seconds (default 25)")
     parser.add_argument("--verbose", "-v", action="store_true", help="status/run: more detail")
@@ -64,6 +65,8 @@ def setup(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--yes", "-y", action="store_true",
                         help="setup: take the defaults instead of asking (needs --token-stdin or a stored token)")
     parser.add_argument("--force", action="store_true", help="restart: stop a run that is still working")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="clean: say what would be freed, remove nothing")
 
 
 def handle(args: argparse.Namespace) -> int:
@@ -140,6 +143,8 @@ def handle(args: argparse.Namespace) -> int:
             return _ask(str(getattr(args, "prompt", "") or ""),
                         product=str(getattr(args, "product", "") or ""),
                         label=str(getattr(args, "label", "") or ""))
+        if command == "clean":
+            return _clean(dry_run=bool(getattr(args, "dry_run", False)))
     except secrets.TokenError as exc:
         print(str(exc), file=sys.stderr)
         return 4
@@ -909,6 +914,31 @@ def _token(stdin: bool = False, show: bool = False) -> int:
         print(f"Stored, but Talvan did not accept it yet: {exc.message}", file=sys.stderr)
         return 2
     print("Start it with `hermes talvan run`, or `hermes talvan install-boot` to keep it running.")
+    return 0
+
+
+# --------------------------------------------------------------------- clean
+
+def _clean(dry_run: bool = False) -> int:
+    """`hermes talvan clean`: free what older runs left on this machine (ENG-287).
+
+    The leftover throwaway Hermes homes and the idle lane build caches the seat owns. It says
+    how much it freed and where the machine's free space stands after.
+    """
+    before = disk.temp_free_gb()
+    result = disk.sweep(dry_run=dry_run)
+    if dry_run:
+        print(f"Would free {result.freed_gb:.2f} GB:")
+    else:
+        print(result.line())
+    for path in result.paths:
+        print(f"  {path}")
+    if result.kept:
+        print(f"Kept {len(result.kept)} folder(s) a live run is using or that is still recent.")
+    after = disk.temp_free_gb()
+    if after is not None:
+        now = f"{after:.1f} GB free" if before is None else f"{after:.1f} GB free (was {before:.1f})"
+        print(f"Disk: {now}.")
     return 0
 
 
