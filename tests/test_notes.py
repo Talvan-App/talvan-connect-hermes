@@ -1,8 +1,7 @@
-"""The seat checks its calls the way Talvan will, before it posts them (ENG-77, the why rule).
+"""The seat checks its calls the way Talvan will, before it posts them (ENG-77, ENG-276, the why rule).
 
-`notes.count` is a port of Talvan's `tracker/words.rs`. The expected counts below were produced by
-compiling that Rust file and running it on the same text (and on 4,000 generated strings, all equal)
-on 2026-12-19, so a drift on either side shows up here.
+`notes.count` is a port of Talvan's `tracker/words.rs`. The expected counts below are the tuples
+pinned by that file's own unit test, so a drift on either side shows up here.
 """
 
 import json
@@ -18,8 +17,13 @@ from talvan_linked import notes, prompt  # noqa: E402
 from test_e2e import SeatCase  # noqa: E402
 
 HERE = Path(__file__).parent
-# (sentence, paragraph, identifiers) for each captured report, from the Rust check itself.
-RUST_COUNTS = [(35, 128, 8), (34, 182, 5), (32, 117, 4), (29, 187, 3), (28, 76, 3), (24, 95, 3), (45, 111, 4), (22, 88, 7), (50, 136, 8), (22, 113, 0), (24, 62, 3), (28, 260, 11), (24, 132, 2), (35, 184, 5)]
+# (sentence, paragraph, characters, repeats) for each captured report, from the Rust check itself.
+RUST_COUNTS = [
+    (35, 128, 786, 1), (34, 183, 1_987, 1), (32, 118, 1_476, 1), (29, 192, 1_590, 1),
+    (28, 76, 1_379, 1), (24, 96, 550, 1), (45, 113, 1_560, 1), (22, 90, 598, 1),
+    (50, 136, 1_482, 1), (22, 113, 681, 1), (24, 64, 712, 1), (28, 264, 2_579, 1),
+    (24, 132, 791, 1), (35, 187, 1_044, 1),
+]
 
 WHY = {"type": "string", "maxLength": 200}
 TOOLS = [
@@ -27,37 +31,64 @@ TOOLS = [
     {"name": "tracker_comment_issue", "schema": {"properties": {"issue": {}, "summary": {}, "why": WHY}}},
     {"name": "tracker_get_issue", "schema": {"properties": {"issue": {}}}},
 ]
-WALL = ("I read the issue and found the failing import lives in the sync worker which was changed last week "
-        "by the migration on seat/eng-77-x in commit a1b2c3d so I fixed it and also ran the checks.")
+# Sixteen 20-word sentences in one paragraph: 320 words, past the fitted 300 (ENG-276).
+PART = ("one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+        "fifteen sixteen seventeen eighteen nineteen twenty.")
+WALL = " ".join([PART] * 16)
 CLEAN = "The import is fixed.\n\nTwo checks pass. Nothing needs you."
 
 
 class CountsMatchTalvan(unittest.TestCase):
-    def test_the_captured_reports_count_exactly_as_the_rust_check_does(self):
+    def test_the_captured_reports_pass_and_count_as_the_rust_check_does(self):
         corpus = (HERE / "fixtures" / "captured-agent-reports.txt").read_text(encoding="utf-8")
         bodies = [b.strip() for b in corpus.split("\n---\n") if b.strip()]
         self.assertEqual(len(bodies), 14)
         for body, want in zip(bodies, RUST_COUNTS):
             c = notes.count(body)
-            self.assertEqual((c["sentence"], c["paragraph"], c["identifiers"]), want)
-            said = notes.refusal(body)
-            # Talvan checks length first, as `check_summary` does, then the counts.
-            self.assertIn("characters" if len(body) > notes.MAX_SUMMARY else f"{want[0]} words", said)
+            self.assertEqual((c["sentence"], c["paragraph"], c["chars"], c["repeats"]), want)
+            self.assertIsNone(notes.refusal(body))
 
     def test_the_rust_unit_cases_hold(self):
-        self.assertEqual(notes.count("Fixed in a1b2c3d on seat/eng-77-x, see #412 and tracker_comment_issue.")["identifiers"], 4)
-        self.assertEqual(notes.count("The PR is at https://github.com/x/y and it is and/or done.")["identifiers"], 0)
-        self.assertEqual(notes.count("It needs read/write access to the folder.")["identifiers"], 0)
-        self.assertEqual(notes.count("The studio has 1000000 bytes free.")["identifiers"], 0)
-        self.assertEqual(notes.count("acceded to the request.")["identifiers"], 0)
-        c = notes.count("The guard lives in `src/tracker.rs`.")
-        self.assertEqual((c["identifiers"], c["sentence"]), (1, 4))
-        c = notes.count("See `src/tracker.rs and stop.")
-        self.assertEqual((c["identifiers"], c["sentence"]), (1, 4))
+        for empty in ("", "   \n\n  \t ", "\n", "- - -"):
+            self.assertIn("empty", notes.refusal(empty) or "", repr(empty))
         line = "one two three four five six seven eight nine ten eleven twelve thirteen"
         for brk in ("\n", "\r", "\r\n"):
             self.assertIsNone(notes.refusal(f"{line}{brk}{line}."))
         self.assertIsNone(notes.refusal("Moved ENG-77 to review. The check refuses a wall of text; free 20 GB on the Studio before the next run."))
+        # Identifiers in the prose are allowed: every captured report carries several.
+        self.assertIsNone(notes.refusal("Fixed in src/tracker.rs at commit a1b2c3d on seat/eng-77-x, see #412."))
+        # A long sentence names its counts; one sentence is "1 time", not "1 times".
+        over = " ".join(f"w{i}" for i in range(1, notes.MAX_SENTENCE + 2)) + "."
+        said = notes.refusal(over) or ""
+        self.assertIn("longest sentence of 61 words", said)
+        self.assertIn("one sentence written 1 time (", said)
+        # An emoji-only note says nothing; thousands of them are a wall of characters.
+        self.assertIn("empty", notes.refusal("👍👍👍") or "")
+        many = "👍" * (notes.MAX_SUMMARY + 1)
+        self.assertIn("no words and 4001 characters", notes.refusal(many) or "")
+
+    def test_padding_is_refused_and_short_structure_is_not(self):
+        padded = "The fix is ready for review. " * 40
+        self.assertEqual(notes.count(padded)["repeats"], 40)
+        self.assertIn("one sentence written 40 times", notes.refusal(padded) or "")
+        self.assertIsNone(notes.refusal("The fix is ready for review. " * notes.MAX_REPEATS))
+        self.assertIn("one sentence written 4 times", notes.refusal("The fix is ready for review. " * 4) or "")
+        self.assertEqual(notes.count("The fix is ready for review.  tHE FIX is ready for REVIEW. ")["repeats"], 2)
+        # A short line closing each section is structure: only a sentence of MIN_REPEAT_WORDS words or
+        # more counts as a repeat.
+        short = "Checks pass.\n\n" * 4
+        self.assertEqual(notes.count(short)["repeats"], 0)
+        self.assertIsNone(notes.refusal(short))
+
+    def test_a_note_past_the_length_is_refused_by_its_length(self):
+        part = "Note part {i} reports what changed in the stage today. Part {i} says what the reader must do next."
+        note = "".join(part.format(i=i) + "\n\n" for i in range(400))
+        self.assertGreater(len(note), notes.MAX_SUMMARY)
+        c = notes.count(note)
+        self.assertEqual(notes.broken(c), ["length"])
+        said = notes.refusal(note) or ""
+        self.assertIn(f"{len(note)} characters", said)
+        self.assertIn("4000 at most", said)
 
 
 class Preflight(unittest.TestCase):
@@ -68,7 +99,7 @@ class Preflight(unittest.TestCase):
         problems = notes.preflight(calls, TOOLS)
         self.assertEqual(len(problems), 2, problems)
         self.assertIn("call_1 (tracker_create_issue) `summary`", problems[0])
-        self.assertIn("2 identifiers", problems[0])
+        self.assertIn("300 at most", problems[0])
         self.assertIn("call_2 (tracker_comment_issue): no `why`", problems[1])
 
     def test_a_key_in_the_wrong_case_is_named(self):
@@ -90,13 +121,22 @@ class Preflight(unittest.TestCase):
         self.assertTrue(notes.preflight([{"name": "tracker_create_issue", "input": {"description": WALL}}]))
         self.assertTrue(notes.preflight([{"name": "tracker_comment_issue", "input": {"body": WALL}}]))
         self.assertTrue(notes.preflight([{"name": "tracker_update_issues", "input": {"issues": [{"summary": CLEAN}, {"summary": WALL}]}}]))
-        self.assertTrue(notes.preflight([{"name": "finish", "input": {"summary": "x " * 1100}}]))
+        self.assertTrue(notes.preflight([{"name": "finish", "input": {"summary": "x " * 2100}}]))
+
+    def test_an_empty_comment_or_finish_is_refused(self):
+        said = notes.preflight([{"name": "tracker_comment_issue", "input": {"issue": "ENG-1", "summary": "  ", "why": "Report."}}])
+        self.assertTrue(said and "empty" in said[0], said)
+        said = notes.preflight([{"name": "finish", "input": {"summary": ""}}])
+        self.assertTrue(said and "empty" in said[0], said)
+        # Clearing an issue's description is not a note: the server allows it, so nothing is flagged.
+        self.assertEqual(notes.preflight([{"name": "tracker_update_issues", "input": {"issues": [{"summary": ""}]}}]), [])
 
 
 class TheBrief(unittest.TestCase):
     def test_the_brief_states_the_numbers_before_the_first_try(self):
         brief = prompt.build_prompt({"session": {"title": "t"}})
-        for words in ("25 words a sentence", "60 words a paragraph", "2000 characters", "no identifiers in the prose"):
+        for words in ("60 words a sentence", "300 words a paragraph", "4000 characters",
+                      "5 words or more written over 3 times", "empty note"):
             self.assertIn(words, brief)
 
     def test_the_task_is_the_whole_ask_not_the_80_character_title(self):
