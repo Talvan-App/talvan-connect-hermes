@@ -372,7 +372,7 @@ def _setup(args) -> int:
         elif running:
             if not boot.status().get("installed"):
                 print("   The running seat keeps its old settings until you stop and start it again.")
-            elif (supervisor.read_status() or {}).get("state") == "working":
+            elif (supervisor.read_status() or {}).get("state") in ("working", "waiting for the gateway"):
                 print("   It is working now; the new settings apply at its next start.")
             else:
                 _restart(force=False)
@@ -427,7 +427,7 @@ def _restart(force: bool = False) -> int:
         print("No background service is installed. Start one with: hermes talvan start")
         return 1
     current = supervisor.read_status() or {}
-    if current.get("state") == "working" and not force:
+    if current.get("state") in ("working", "waiting for the gateway") and not force:
         print("It is working on a run. Wait for it to finish, then run this again,\n"
               "or add --force to stop the run now.")
         return 1

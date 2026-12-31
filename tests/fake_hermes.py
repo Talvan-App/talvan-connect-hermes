@@ -83,6 +83,23 @@ if log:
         fh.write(f"===SOURCE {named_source}===\n" + prompt + "\n\n===TURN===\n\n")
 
 script_path = os.environ.get("TALVAN_FAKE_ANSWERS")
+# A gateway that is restarting refuses a turn before any session starts. TALVAN_FAKE_GATEWAY_BUSY
+# makes the first N turns fail that way (a result carrying the gateway's error, no ledger), so a
+# test can prove the seat waits and retries instead of spending a model attempt or a review round
+# (ENG-294). The count lives beside the answers file so it survives one process per turn.
+gateway_busy = int(os.environ.get("TALVAN_FAKE_GATEWAY_BUSY") or 0)
+if gateway_busy:
+    gateway_path = (script_path or "/tmp/tv-fake") + ".gateway"
+    try:
+        already = int(open(gateway_path, encoding="utf-8").read().strip() or 0)
+    except (OSError, ValueError):
+        already = 0
+    if already < gateway_busy:
+        with open(gateway_path, "w", encoding="utf-8") as fh:
+            fh.write(str(already + 1))
+        why = os.environ.get("TALVAN_FAKE_GATEWAY_ERROR") or "Gateway draining: update_paused"
+        emit({"type": "result", "session_id": "", "exit_code": 1, "text": "", "error": why})
+        raise SystemExit(0)
 answers = ["Done."]
 if script_path and os.path.exists(script_path):
     with open(script_path, encoding="utf-8") as fh:

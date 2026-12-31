@@ -51,6 +51,39 @@ _FILE_KEYS = ("path", "file_path", "filepath", "filename", "notebook_path")
 
 Progress = Callable[[dict], None]
 
+# The Hermes gateway refuses a turn before any session starts while it is restarting (draining a
+# pending update, starting again, or briefly unreachable). These are not model failures: the
+# seat waits for the gateway and tries the same turn again (ENG-294). A mid-turn `Gateway
+# disconnected` is deliberately absent: its outcome is unknown, so it is never retried.
+_GATEWAY_NOT_READY = (
+    "gateway draining",
+    "gateway starting",
+    "gateway inaccessible",
+    "gateway could not start",
+    "gateway connection failed",
+    "gateway connection timed out",
+    "gateway bootstrap timed out",
+    "gateway did not answer",
+)
+
+
+def gateway_unavailable(exc: object) -> bool:
+    """Whether a turn failed because the Hermes gateway was restarting or unreachable.
+
+    Reads a TurnError's message and stderr (or a plain string), so it classifies both a result
+    carrying the gateway's error and a no-result turn whose stderr says why.
+    """
+    said = f"{exc}\n{getattr(exc, 'stderr', '') or ''}".lower()
+    return any(marker in said for marker in _GATEWAY_NOT_READY)
+
+
+def _gateway_line(stderr: str) -> str:
+    """The stderr line that names the gateway, when there is one."""
+    for line in reversed((stderr or "").splitlines()):
+        if gateway_unavailable(line):
+            return line.strip()[:240]
+    return ""
+
 
 class TurnError(RuntimeError):
     """The turn could not finish. ``partial`` is whatever it had produced when it stopped, so the
@@ -443,16 +476,22 @@ def _run_once(prompt: str, settings: Settings, source: str,
                         kind=stop_kind or "stopped", minutes=stop_minutes, usage=ledger,
                         session_id=turn_session)
     if result is None:
-        raise TurnError("the Hermes turn ended without a final message", stderr=stderr,
+        gateway = gateway_unavailable(stderr)
+        why = _gateway_line(stderr)
+        message = (f"the Hermes turn failed: {why}" if gateway and why
+                   else "the Hermes turn ended without a final message")
+        raise TurnError(message, stderr=stderr,
                         code=proc.returncode, partial="".join(text_parts).strip(),
-                        kind="no_result", usage=ledger, session_id=turn_session)
+                        kind="gateway" if gateway else "no_result", usage=ledger,
+                        session_id=turn_session)
     text = str(result.get("text") or "".join(text_parts) or "").strip()
     raw_error = str(result.get("error") or "").strip()
     exit_code = int(result.get("exit_code") or proc.returncode or 0)
     if raw_error:
         partial = text if (calls > 0 and not thinking.provider_error(text, calls=calls)) else ""
+        kind = "gateway" if gateway_unavailable(raw_error) else "failed"
         raise TurnError(f"the Hermes turn failed: {raw_error}", stderr=stderr,
-                        code=exit_code, partial=partial, kind="failed", usage=ledger,
+                        code=exit_code, partial=partial, kind=kind, usage=ledger,
                         session_id=turn_session)
     # A turn that failed on the model or its provider (a usage limit, rate limit, or raw API
     # refusal) is never an answer (ENG-109), even when Hermes exited 0 and put the refusal in
@@ -464,8 +503,9 @@ def _run_once(prompt: str, settings: Settings, source: str,
                         session_id=turn_session)
     if exit_code != 0 and calls == 0:
         why = (text.splitlines()[0][:240] if text else f"exit code {exit_code}")
+        kind = "gateway" if gateway_unavailable(f"{text}\n{stderr}") else "failed"
         raise TurnError(f"the Hermes turn failed: {why}", stderr=stderr,
-                        code=exit_code, partial="", kind="failed", usage=ledger,
+                        code=exit_code, partial="", kind=kind, usage=ledger,
                         session_id=turn_session)
     return TurnResult(
         text=text,

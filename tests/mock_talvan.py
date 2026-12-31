@@ -389,7 +389,7 @@ class MockTalvan:
         results = []
         for call in calls:
             name = call.get("name")
-            if name == "finish":
+            if name in ("finish", "tracker_review_verdict"):
                 session["state"] = "done"
             results.append({"call_id": call.get("id"), "name": name, "ok": True,
                             "output": {"call": name, "echo": call.get("input")}})
