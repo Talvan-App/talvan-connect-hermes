@@ -1162,6 +1162,14 @@ class Seat:
                         provider=asked.provider if asked else None,
                         continue_name=continue_name, extra_env=extra_env)
                 except TurnError as exc:
+                    if exc.kind == "ceiling" and waiting_since is not None:
+                        # The last retry was given what was left of the step ceiling and ran out
+                        # of it inside the child: keep the wait in the sentence a person reads.
+                        raise TurnError(
+                            f"the Hermes turn was stopped at its {max(1, round(step_ceiling))}s "
+                            "ceiling while waiting for the Hermes gateway",
+                            stderr=exc.stderr, code=exc.code, kind="ceiling",
+                            usage=exc.usage, session_id=exc.session_id) from None
                     if not (exc.kind == "gateway" or gateway_unavailable(exc)):
                         raise
                     if waiting_since is None:
