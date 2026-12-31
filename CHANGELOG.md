@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.5 — 2026-12-31
+
+Turn-side Tracker reads find the seat's own token when the gateway serves a named profile (ENG-293).
+
+- **Profile-aware token resolution**: `secrets.hermes_home()` now asks Hermes'
+  `get_hermes_home()` first, so `talvan_get_issue` / `talvan_search_issues` / `talvan_receipt` in a
+  turn find the seat's profile `.env` (for example `~/.hermes/profiles/patch/.env`) instead of
+  only the gateway's default `~/.hermes/.env`. `HERMES_SESSION_PROFILE` is used as a fallback.
+
 ## 0.11.0 — 2026-12-23
 
 Coding runs without a run GitHub token still get a lane and their own branch (the fallback path).
