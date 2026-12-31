@@ -459,7 +459,10 @@ def _run_once(prompt: str, settings: Settings, source: str,
 
     stderr = "\n".join(stderr_lines[-40:])
     if stopped:
-        if stop_kind != "cancelled" and disk.looks_full(stderr):
+        # A stop is a slow model or a cancellation, not a disk failure: Hermes' error output
+        # may mention a full disk (a file it read, a warning it logged) on a machine with room
+        # to spare. Call it a disk problem only when the disk really is cramped.
+        if stop_kind != "cancelled" and disk.cramped() and disk.looks_full(stderr):
             raise disk_error() from None
         partial = str((result or {}).get("text") or "".join(text_parts) or "").strip()
         raise TurnError(stopped, stderr=stderr, code=proc.returncode, partial=partial,
@@ -473,9 +476,12 @@ def _run_once(prompt: str, settings: Settings, source: str,
                         kind="no_result", usage=ledger, session_id=turn_session)
     text = str(result.get("text") or "".join(text_parts) or "").strip()
     raw_error = str(result.get("error") or "").strip()
-    if disk.looks_full(stderr) or disk.looks_full(raw_error):
+    reported_exit = result.get("exit_code")
+    exit_code = int(reported_exit) if reported_exit is not None else int(proc.returncode or 0)
+    # Only a turn that failed can have failed on the disk: an answer that arrived with exit 0
+    # and no error is kept, whatever its stderr happens to mention.
+    if (raw_error or exit_code != 0) and (disk.looks_full(stderr) or disk.looks_full(raw_error)):
         raise disk_error() from None
-    exit_code = int(result.get("exit_code") or proc.returncode or 0)
     if raw_error:
         partial = text if (calls > 0 and not thinking.provider_error(text, calls=calls)) else ""
         raise TurnError(f"the Hermes turn failed: {raw_error}", stderr=stderr,

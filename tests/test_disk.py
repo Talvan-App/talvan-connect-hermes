@@ -150,6 +150,16 @@ class LaneCaches(unittest.TestCase):
         self.assertTrue(cache.exists(), "a cache cargo is using must never be removed")
         self.assertIn(str(cache), result.kept)
 
+    def test_an_unreadable_lane_cache_root_is_ignored_not_fatal(self):
+        cache_file = self.root / "not-a-dir"
+        cache_file.write_text("x", encoding="utf-8")
+        self.assertEqual(disk.lane_cache_dirs(str(cache_file)), [])
+        locked = self.root / "locked"
+        locked.mkdir()
+        locked.chmod(0o000)
+        self.addCleanup(locked.chmod, 0o700)
+        self.assertEqual(disk.lane_cache_dirs(str(locked)), [])
+
 
 class DiskErrorText(unittest.TestCase):
     def test_the_message_names_the_command_that_fixes_it(self):
@@ -172,6 +182,13 @@ class DiskErrorText(unittest.TestCase):
 
 
 class TurnDiskFull(unittest.TestCase):
+    def make_script(self, body: str) -> str:
+        tmp = Path(tempfile.mkdtemp(prefix="talvan-disk-turn-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        script = tmp / "hermes_fake.py"
+        script.write_text(body, encoding="utf-8")
+        return f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+
     def test_a_full_disk_at_turn_start_is_a_plain_disk_error(self):
         broken = SimpleNamespace(mkstemp=mock.Mock(side_effect=OSError(28, "No space left on device")))
         with mock.patch.object(hermes_turn, "tempfile", broken):
@@ -181,21 +198,58 @@ class TurnDiskFull(unittest.TestCase):
         self.assertIn("hermes talvan clean", str(caught.exception))
 
     def test_a_turn_whose_hermes_hit_enospc_is_a_disk_error(self):
-        tmp = Path(tempfile.mkdtemp(prefix="talvan-disk-turn-"))
-        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
-        script = tmp / "hermes_enospc.py"
-        script.write_text(
+        cmd = self.make_script(
             "import sys\n"
             "sys.stderr.write('fatal: write failed: No space left on device\\n')\n"
             "sys.exit(1)\n",
-            encoding="utf-8",
         )
-        cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
         with mock.patch.dict(os.environ, {"TALVAN_TURN_CMD": cmd}):
             with self.assertRaises(TurnError) as caught:
                 hermes_turn._run_once("prompt", Settings(), "cli", timeout=10)
         self.assertEqual(caught.exception.kind, "disk")
         self.assertIn("hermes talvan clean", str(caught.exception))
+
+    def test_a_failed_result_whose_stderr_names_a_full_disk_is_a_disk_error(self):
+        cmd = self.make_script(
+            "import json, sys\n"
+            "sys.stderr.write('fatal: write failed: No space left on device\\n')\n"
+            "print(json.dumps({'type': 'result', 'exit_code': 1, 'text': ''}), flush=True)\n"
+            "sys.exit(1)\n",
+        )
+        with mock.patch.dict(os.environ, {"TALVAN_TURN_CMD": cmd}):
+            with self.assertRaises(TurnError) as caught:
+                hermes_turn._run_once("prompt", Settings(), "cli", timeout=10)
+        self.assertEqual(caught.exception.kind, "disk")
+
+    def test_a_finished_turn_whose_stderr_mentions_a_full_disk_still_answers(self):
+        cmd = self.make_script(
+            "import json, sys\n"
+            "sys.stderr.write('warning: earlier step mentioned disk full while reading notes\\n')\n"
+            "print(json.dumps({'type': 'result', 'session_id': 'local-x', 'exit_code': 0,\n"
+            "                  'text': 'The answer.'}), flush=True)\n"
+            "sys.exit(0)\n",
+        )
+        with mock.patch.dict(os.environ, {"TALVAN_TURN_CMD": cmd}):
+            result = hermes_turn._run_once("prompt", Settings(), "cli", timeout=10)
+        self.assertEqual(result.text, "The answer.")
+        self.assertEqual(result.exit_code, 0)
+
+    def test_a_stopped_turn_is_only_a_disk_error_when_the_disk_really_is_cramped(self):
+        cmd = self.make_script(
+            "import sys, time\n"
+            "sys.stderr.write('fatal: write failed: No space left on device\\n')\n"
+            "time.sleep(30)\n",
+        )
+        with mock.patch.dict(os.environ, {"TALVAN_TURN_CMD": cmd}), \
+                mock.patch.object(hermes_turn.disk, "cramped", lambda: False):
+            with self.assertRaises(TurnError) as caught:
+                hermes_turn._run_once("prompt", Settings(), "cli", timeout=1)
+        self.assertEqual(caught.exception.kind, "ceiling")
+        with mock.patch.dict(os.environ, {"TALVAN_TURN_CMD": cmd}), \
+                mock.patch.object(hermes_turn.disk, "cramped", lambda: True):
+            with self.assertRaises(TurnError) as caught:
+                hermes_turn._run_once("prompt", Settings(), "cli", timeout=1)
+        self.assertEqual(caught.exception.kind, "disk")
 
 
 class SeatDisk(SeatCase):

@@ -198,8 +198,11 @@ def lane_cache_dirs(cache_root: Optional[str] = None) -> list[Path]:
     root = Path(os.path.expanduser(str(cache_root or "").strip()))
     if not root.is_dir():
         return []
-    return [entry for entry in sorted(root.iterdir())
-            if entry.is_dir() and not entry.is_symlink()]
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return []  # an unreadable cache root is never worth failing a sweep over
+    return [entry for entry in entries if entry.is_dir() and not entry.is_symlink()]
 
 
 def _cache_idle(path: Path, hours: float, now: float) -> bool:
