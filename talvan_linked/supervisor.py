@@ -52,8 +52,7 @@ from . import thinking
 from . import update as update_mod
 from . import workspace as workspace_mod
 from .config import PLUGIN_ID, Settings, load_settings
-from .hermes_turn import (DEFAULT_TIMEOUT, TurnError, TurnResult, gateway_unavailable,
-                          rename_session, run_turn)
+from .hermes_turn import (DEFAULT_TIMEOUT, TurnError, TurnResult, rename_session, run_turn)
 from . import notes
 from .protocol import Client, Paused, Refused, RunClosed, TalvanError, Transient
 from . import secrets
@@ -1127,6 +1126,16 @@ class Seat:
                                         "calls": 0, "files": 0})
             time.sleep(min(GATEWAY_WAIT_POLL, retry_at - now))
 
+    @staticmethod
+    def _gateway_retryable(exc: TurnError) -> bool:
+        """Whether the gateway refused the turn before it did any work.
+
+        Only a refusal before a session starts may be tried again: a turn that already ran a
+        tool, spent tokens or wrote output has side effects and must not replay its brief.
+        """
+        return (exc.kind == "gateway" and not exc.calls and not exc.partial
+                and not exc.usage and not exc.session_id)
+
     def _run_turn_when_gateway_ready(self, run: str, brief: str, turn_settings: Settings, *,
                                      step_no: int, asked: Optional[thinking.Model],
                                      heartbeat: Optional["Heartbeat"], deadline: float,
@@ -1141,17 +1150,28 @@ class Seat:
         """
         wait = GATEWAY_RETRY_SECONDS
         waiting_since: Optional[float] = None
+        waited_gateway = False
         try:
             while True:
                 if self._cancelled(heartbeat):
-                    raise TurnError("the Hermes turn was cancelled", kind="cancelled")
+                    raise TurnError("the Hermes turn was cancelled", kind="cancelled",
+                                    gateway_wait=waited_gateway)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    waited = " while waiting for the Hermes gateway" if waiting_since else ""
+                    waited = " while waiting for the Hermes gateway" if waited_gateway else ""
                     raise TurnError(
                         f"the Hermes turn was stopped at its {max(1, round(step_ceiling))}s ceiling"
                         + waited,
-                        kind="ceiling")
+                        kind="ceiling", gateway_wait=waited_gateway)
+                if waiting_since is not None:
+                    # The wait is over and the retried turn is starting: stop saying the seat is
+                    # waiting before the turn's own duration counts as wait (ENG-294).
+                    waited = time.monotonic() - waiting_since
+                    log.info("run %s: the gateway is back after %ds; the turn ran", run,
+                             int(waited))
+                    record("gateway.ready", run=run, step=step_no, waited_seconds=int(waited))
+                    self.status.waiting_gateway(run, False)
+                    waiting_since = None
                 try:
                     turn = run_turn(
                         brief, turn_settings,
@@ -1162,18 +1182,21 @@ class Seat:
                         provider=asked.provider if asked else None,
                         continue_name=continue_name, extra_env=extra_env)
                 except TurnError as exc:
-                    if exc.kind == "ceiling" and waiting_since is not None:
+                    if exc.kind == "ceiling" and waited_gateway:
                         # The last retry was given what was left of the step ceiling and ran out
-                        # of it inside the child: keep the wait in the sentence a person reads.
+                        # of it inside the child: keep the wait in the sentence a person reads and
+                        # keep the partial answer the attempt had produced (ENG-294).
                         raise TurnError(
                             f"the Hermes turn was stopped at its {max(1, round(step_ceiling))}s "
                             "ceiling while waiting for the Hermes gateway",
-                            stderr=exc.stderr, code=exc.code, kind="ceiling",
-                            usage=exc.usage, session_id=exc.session_id) from None
-                    if not (exc.kind == "gateway" or gateway_unavailable(exc)):
+                            stderr=exc.stderr, code=exc.code, partial=exc.partial,
+                            kind="ceiling", usage=exc.usage, session_id=exc.session_id,
+                            calls=exc.calls, gateway_wait=True) from None
+                    if not self._gateway_retryable(exc):
                         raise
                     if waiting_since is None:
                         waiting_since = time.monotonic()
+                        waited_gateway = True
                         log.warning("run %s: the Hermes gateway is not ready (%s); waiting for it",
                                     run, exc)
                         record("gateway.waiting", run=run, step=step_no, error=str(exc)[:300])
@@ -1181,10 +1204,6 @@ class Seat:
                     self._wait_before_gateway_retry(wait, heartbeat, deadline, waiting_since)
                     wait = min(GATEWAY_RETRY_MAX, wait * 2)
                     continue
-                if waiting_since is not None:
-                    waited = time.monotonic() - waiting_since
-                    log.info("run %s: the gateway is back after %ds; the turn ran", run, int(waited))
-                    record("gateway.ready", run=run, step=step_no, waited_seconds=int(waited))
                 return turn
         finally:
             if waiting_since is not None:
@@ -1288,8 +1307,10 @@ class Seat:
                     if not reason or not order or asked is None:
                         # The seat stopped this turn, Hermes would not start, or there is no next
                         # model to move to: the run ends saying why, keeping any switches or
-                        # earlier attempt usage already spent on this step.
-                        raise _stop_error(exc, asked, ran_model=(exc.kind != "start")) from None
+                        # earlier attempt usage already spent on this step. A ceiling reached
+                        # while waiting for the gateway called no model, so it is booked as such.
+                        ran_model = exc.kind != "start" and not exc.gateway_wait
+                        raise _stop_error(exc, asked, ran_model=ran_model) from None
                     attempt_usage = (thinking.usage_report(exc.usage, models, asked)
                                      if exc.usage else {})
                     attempts.append(attempt_usage or thinking.unknown_usage())

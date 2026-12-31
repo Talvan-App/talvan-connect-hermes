@@ -121,6 +121,8 @@ def status_lines(*, version: str, status: dict, alive: bool, settings: Settings,
             task = _short(status.get("task"), 70)
             lines.append("Running — waiting for the gateway"
                          + (f" on “{task}”" if task else "") + ".")
+            if degraded:
+                lines.append(f"  {degraded}")
         elif state == "degraded" or (state == "idle" and degraded):
             lines.append(f"Running — {degraded or 'degraded'}.")
         elif state == "idle":

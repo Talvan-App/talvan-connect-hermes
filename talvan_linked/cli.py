@@ -874,7 +874,7 @@ def _seat_after_boot(launchd_pid: int, timeout: float = 20.0) -> dict:
             last["matches"] = True
             return last
         if pid and pid != launchd_pid and supervisor.pid_alive(pid) and last.get("state") in (
-                "waiting", "idle", "working"):
+                "waiting", "idle", "working", "waiting for the gateway"):
             last["waiting"] = True
             return last
         time.sleep(1.0)
