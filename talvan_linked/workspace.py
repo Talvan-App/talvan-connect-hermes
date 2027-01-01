@@ -32,7 +32,12 @@ _ISSUE_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9})-(\d{1,6})\b")
 
 
 class WorkspaceError(RuntimeError):
-    """A lane or branch could not be prepared. The caller logs it and runs without one."""
+    """A lane or branch could not be prepared. ``blocker`` names the file git refused over."""
+
+    def __init__(self, message: str, *, blocker: str = "", stderr: str = ""):
+        super().__init__(message)
+        self.blocker = blocker
+        self.stderr = stderr
 
 
 @dataclass
@@ -66,10 +71,16 @@ class LanePool:
         if not self.lanes:
             raise WorkspaceError(f"no lane1, lane2 ... checkouts under {self.dir}")
 
-    def acquire(self, cancel=None, poll: float = 0.5) -> Optional[Lane]:
-        """Claim the first free lane. Returns None if cancel was set while waiting."""
+    def acquire(self, cancel=None, poll: float = 0.5,
+                skip: Optional[set] = None) -> Optional[Lane]:
+        """Claim the first free lane. Returns None if cancel was set while waiting, or when
+        every lane is in ``skip`` (lanes that just would not reset, ENG-312)."""
+        skipped = set(skip or ())
+        waiting = [p for p in self.lanes if p.name not in skipped]
+        if not waiting:
+            return None
         while not (cancel is not None and cancel.is_set()):
-            for path in self.lanes:
+            for path in waiting:
                 lock_path = self.dir / f".{path.name}.lock"
                 fh = open(lock_path, "a+")
                 try:
@@ -150,12 +161,68 @@ def git_env(github: dict, lanes_dir: Path) -> dict:
     return env
 
 
-def _git(lane: Path, args: list[str], env: dict, timeout: int = 180) -> str:
+_LOCK_RE = re.compile(r"Unable to create '([^']+\.lock)'")
+_UNTRACKED_RE = re.compile(r"untracked working tree files would be overwritten by checkout:\s*\n\t([^\n]+)")
+
+
+def no_lane_reason(failures: list[dict]) -> str:
+    """The sentence a run ends with when no lane could be reset (ENG-312).
+
+    One line in plain words that leads with the blocking file, because Talvan's `Not started:`
+    line on the issue keeps only the first 160 characters. Talvan keeps the whole sentence on
+    the run.
+    """
+    rows = [f for f in (failures or []) if isinstance(f, dict)]
+    named = [f for f in rows if str(f.get("blocker") or "").strip()]
+    if named:
+        first = named[0]
+        lane = str(first.get("lane") or "").strip()
+        blocker = str(first.get("blocker") or "").strip()
+        others = len(rows) - 1
+        rest = ""
+        if others == 1:
+            rest = " and one more lane"
+        elif others > 1:
+            rest = f" and {others} more lanes"
+        where = f"blocks {lane}{rest}" if lane else f"blocks a lane{rest}"
+        sentence = f"No lane could be reset: {blocker} {where}. Nothing ran."
+        return sentence[:400]
+    errs = [str(f.get("error") or "").strip() for f in rows if str(f.get("error") or "").strip()]
+    detail = errs[0][:200] if errs else "no lane was free"
+    return f"No lane could be reset: {detail}. Nothing ran."[:400]
+
+
+def blocked_path(stderr: str, lane: str) -> str:
+    """The file git refused over, or empty when its message names none (ENG-312).
+
+    The one git failure that keeps coming back is a lock file left by a crashed process:
+    ``fatal: Unable to create '<lane>/.git/index.lock': File exists.`` Its last line is
+    ``remove the file manually to continue.`` and names nothing, so the path is read out of the
+    ``Unable to create`` line, or the checkout refusal that lists the files in the way.
+    """
+    text = str(stderr or "")
+    m = _LOCK_RE.search(text)
+    if m:
+        raw = m.group(1).strip()
+        return raw if os.path.isabs(raw) else str(Path(lane) / raw)
+    m = _UNTRACKED_RE.search(text)
+    if m:
+        raw = m.group(1).strip()
+        return raw if os.path.isabs(raw) else str(Path(lane) / raw)
+    return ""
+
+
+def _git(lane: Path, args: list[str], env: dict, timeout: int =180) -> str:
     proc = subprocess.run(["git", "-C", str(lane), *args], capture_output=True, text=True,
                           env=env, timeout=timeout)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip().splitlines()
-        raise WorkspaceError(f"git {' '.join(args[:2])} failed: {(err[-1] if err else proc.returncode)}")
+        last = err[-1] if err else str(proc.returncode)
+        blocker = blocked_path(proc.stderr or proc.stdout or "", str(lane))
+        msg = f"git {' '.join(args[:2])} failed: {last}"
+        if blocker:
+            msg = f"git {' '.join(args[:2])} failed: {last} ({blocker})"
+        raise WorkspaceError(msg, blocker=blocker, stderr=proc.stderr or proc.stdout or "")
     return (proc.stdout or "").strip()
 
 

@@ -1486,6 +1486,62 @@ class Seat:
             log.debug("end %s with an error: %s", run, stop.message)
             return False
 
+    def _claim_lane(self, run: str, ctx: dict, session: dict,
+                    github: Optional[dict], gh: dict, meta: dict, hb) -> tuple:
+        """Claim a lane that resets and cut its branch (ENG-312).
+
+        A lane that will not reset is named with the file that blocked it and left alone; the
+        next free lane is tried. When none is left, returns lane None and the caller puts the
+        wake back with the reason. Returns (lane, ws, extra_env, lane_cwd, cancelled, failures).
+        """
+        failures: list[dict] = []
+        try:
+            pool = workspace_mod.LanePool(self.settings.lanes_dir)
+        except workspace_mod.WorkspaceError as exc:
+            log.warning("run %s: no lane: %s", run, exc)
+            record("workspace.failed", run=run, error=str(exc)[:300])
+            return None, None, None, None, False, [{"lane": "", "blocker": "",
+                                                     "error": str(exc)[:300]}]
+        skipped: set[str] = set()
+        while True:
+            lane = pool.acquire(cancel=hb.cancel_event, skip=skipped)
+            if lane is None:
+                break
+            try:
+                ws = workspace_mod.prepare(
+                    lane.path, gh, resume=bool(meta.get("resume")),
+                    prev_workspace=meta.get("workspace") or {}, run=run,
+                    task=str(ctx.get("task") or ""),
+                    title=str(session.get("title") or ""), settings=self.settings)
+                if not github:
+                    ws = {**ws, "no_github": True}
+                lane_cwd = str(lane.path)
+                extra_env = workspace_mod.turn_env(gh, ws, lane.path)
+                hb.set_workspace(ws)
+                record("workspace.ready", run=run, branch=ws.get("branch"),
+                       lane=lane.name, host=ws.get("host"), token=bool(github))
+                if not github:
+                    log.warning(
+                        "run %s: no GitHub token in the run context; using lane %s on "
+                        "branch %s with this machine's own credentials", run, lane.name,
+                        ws.get("branch"))
+                    record("workspace.no_github", run=run, branch=ws.get("branch"),
+                           next="Talvan: link the repo to the issue's team, press "
+                                "Protect main, and give the app Contents: write and "
+                                "Administration: write")
+                return lane, ws, extra_env, lane_cwd, False, failures
+            except workspace_mod.WorkspaceError as exc:
+                blocker = str(getattr(exc, "blocker", "") or "")
+                log.warning("run %s: lane %s would not reset%s: %s", run, lane.name,
+                            f" (blocked by {blocker})" if blocker else "", exc)
+                record("workspace.failed", run=run, lane=lane.name, blocker=blocker,
+                       error=str(exc)[:300])
+                failures.append({"lane": lane.name, "blocker": blocker,
+                                 "error": str(exc)[:300]})
+                skipped.add(lane.name)
+                lane.release()
+        return None, None, None, None, hb.cancel_event.is_set(), failures
+
     def _refuse(self, run: str, ctx: dict, session: dict, refusal: dict) -> None:
         """A wake from someone who is not the owner: nothing runs, and nobody is left guessing.
 
@@ -1576,51 +1632,29 @@ class Seat:
             origin = session.get("origin") if isinstance(session.get("origin"), dict) else {}
             on_issue = origin.get("kind") == "tracker_issue"
             if self.settings.lanes_dir and (github or on_issue):
-                try:
-                    pool = workspace_mod.LanePool(self.settings.lanes_dir)
-                    lane = pool.acquire(cancel=hb.cancel_event)
-                except workspace_mod.WorkspaceError as exc:
-                    log.warning("run %s: no lane: %s", run, exc)
-                    record("workspace.failed", run=run, error=str(exc)[:300])
-                    lane = None
-                if lane is None and hb.cancel_event.is_set():
+                gh = github or {
+                    "branch_prefix": workspace_mod.seat_prefix(str(agent.get("handle") or ""))
+                }
+                lane, ws, extra_env, lane_cwd, cancelled, lane_failures = self._claim_lane(
+                    run, ctx, session, github, gh, meta, hb)
+                if cancelled:
                     log.info("run %s: cancelled while waiting for a lane", run)
                     return
-                if lane is not None:
-                    gh = github or {
-                        "branch_prefix": workspace_mod.seat_prefix(str(agent.get("handle") or ""))
-                    }
+                if lane is None:
+                    # No lane would reset: never start a turn with no lane (ENG-312). Give the
+                    # run back with the file that blocked it, so the run and the issue say why.
+                    reason = workspace_mod.no_lane_reason(lane_failures)
+                    log.warning("run %s: %s", run, reason)
+                    record("workspace.no_lane", run=run, reason=reason,
+                           failures=lane_failures)
                     try:
-                        ws = workspace_mod.prepare(
-                            lane.path, gh, resume=bool(meta.get("resume")),
-                            prev_workspace=meta.get("workspace") or {}, run=run,
-                            task=str(ctx.get("task") or ""),
-                            title=str(session.get("title") or ""), settings=self.settings)
-                        if not github:
-                            ws = {**ws, "no_github": True}
-                        lane_cwd = str(lane.path)
-                        extra_env = workspace_mod.turn_env(gh, ws, lane.path)
-                        hb.set_workspace(ws)
-                        ctx = {**ctx, "talvan_workspace": ws, "wake": meta}
-                        record("workspace.ready", run=run, branch=ws.get("branch"),
-                               lane=lane.name, host=ws.get("host"), token=bool(github))
-                        if not github:
-                            log.warning(
-                                "run %s: no GitHub token in the run context; using lane %s on "
-                                "branch %s with this machine's own credentials", run, lane.name,
-                                ws.get("branch"))
-                            record("workspace.no_github", run=run, branch=ws.get("branch"),
-                                   next="Talvan: link the repo to the issue's team, press "
-                                        "Protect main, and give the app Contents: write and "
-                                        "Administration: write")
-                    except workspace_mod.WorkspaceError as exc:
-                        log.warning("run %s: workspace not ready: %s", run, exc)
-                        record("workspace.failed", run=run, error=str(exc)[:300])
-                        lane.release()
-                        lane = None
-                        ws = None
-                        extra_env = None
-                        lane_cwd = None
+                        self.client.end(run, error=reason[:400])  # type: ignore[union-attr]
+                    except TalvanError as stop:
+                        log.warning("run %s: end after no lane: %s", run, stop.message)
+                    session_state = "failed"
+                    ended_early = True
+                    return
+                ctx = {**ctx, "talvan_workspace": ws, "wake": meta}
             if self.settings.thread_continue and session.get("id"):
                 continue_name = f"talvan-{session['id']}"
             while not self.stop_event.is_set() and not hb.cancel_event.is_set():

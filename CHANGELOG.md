@@ -1,7 +1,23 @@
 # Changelog
 
-## 0.11.0 — 2026-12-23
+## 0.12.2 — 2027-01-01
 
+A lane that will not reset no longer starts a turn with no lane (ENG-312).
+
+- **The blocking file is named.** `workspace.blocked_path` reads the path out of git's own
+  message (a leftover `index.lock`, or an untracked file a checkout refused to overwrite);
+  `WorkspaceError` carries it as `blocker` and keeps git's stderr.
+- **The next free lane is tried.** A lane that fails `prepare` is skipped and another is
+  claimed; the log line and `workspace.failed` record name the lane and the blocker.
+- **No lane works: the wake is put back.** Instead of `lane=None` and a turn with `cwd` unset,
+  the run ends with a plain sentence naming the file and saying nothing ran; `workspace.no_lane`
+  goes on the events record. The issue gets `Not started: No lane could be reset: <file> blocked lane1…`,
+  so the file is on the run's record and on the issue.
+- **Tests**: `tests/test_workspace_lane.py` (blocker parsing, stderr kept) and
+  `tests/test_lane_reset.py` (fall-over to lane2; every lane blocked ends the wake with the
+  file named and no turn).
+
+## 0.11.0 — 2026-12-23
 Coding runs without a run GitHub token still get a lane and their own branch (the fallback path).
 
 - **Automatic for Tracker-issue runs**: when the run context has no `github` (repo not linked,

@@ -309,7 +309,10 @@ a linked repository) and `lanes_dir` is set, the seat turns the run into a small
 workstation:
 
 - **Lane**: the first free checkout under `lanes_dir` (`lane1`, `lane2` …) is claimed with an
-  exclusive lock for the run; a second concurrent run takes the next lane. Released on end.
+  exclusive lock for the run; a second concurrent run takes the next lane. Released on end. A
+  lane that refuses to reset (a leftover `index.lock`, an untracked file in the way) is named
+  with the file that blocked it and skipped; the next free lane is tried. When no lane resets,
+  the run ends with that file in its reason and no turn starts (ENG-312).
 - **Branch**: a new branch under Talvan's `branch_prefix` (`seat/<handle>/<issue>-<run tail>`)
   off the default branch, or the branch a resumed wake already owns (`wake.workspace.branch`).
   A new branch starts clean; a resumed lane keeps its uncommitted work.
