@@ -1641,18 +1641,20 @@ class Seat:
                     log.info("run %s: cancelled while waiting for a lane", run)
                     return
                 if lane is None:
-                    # No lane would reset: never start a turn with no lane (ENG-312). Give the
-                    # run back with the file that blocked it, so the run and the issue say why.
+                    # No lane would reset: never start a turn with no lane (ENG-312). The run
+                    # ends through the same failed path a stopped turn takes, so the seat's
+                    # status records the reason and a failed ending is given back the same way.
+                    # No step is posted: no turn ran, and Talvan's ending carries the reason.
                     reason = workspace_mod.no_lane_reason(lane_failures)
                     log.warning("run %s: %s", run, reason)
                     record("workspace.no_lane", run=run, reason=reason,
                            failures=lane_failures)
-                    try:
-                        self.client.end(run, error=reason[:400])  # type: ignore[union-attr]
-                    except TalvanError as stop:
-                        log.warning("run %s: end after no lane: %s", run, stop.message)
+                    lane_error = TurnError(reason, kind="no_lane")
+                    ended_early = self._fail_turn(run, lane_error, session)
+                    # If that ending did not land, the finally retries it with the same reason
+                    # rather than closing the run as answered (ENG-109).
+                    lost_error = lane_error
                     session_state = "failed"
-                    ended_early = True
                     return
                 ctx = {**ctx, "talvan_workspace": ws, "wake": meta}
             if self.settings.thread_continue and session.get("id"):

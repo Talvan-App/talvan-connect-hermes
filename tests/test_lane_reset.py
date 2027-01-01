@@ -93,6 +93,29 @@ class LaneReset(SeatCase):
         no_lane = [e for e in events if e["kind"] == "workspace.no_lane"]
         self.assertEqual(len(no_lane), 1)
         self.assertIn("No lane could be reset", no_lane[0]["reason"])
+        # The run fails through the same path a stopped turn takes, so the seat's events name
+        # the reason on the run and not only on the wake it gave back.
+        failed = [e for e in events if e["kind"] == "turn.failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].get("failure_kind"), "no_lane")
+        self.assertIn("No lane could be reset", failed[0].get("error") or "")
+
+    def test_an_ending_that_fails_is_given_back_again_never_closed_as_answer(self):
+        # The first /end is refused; the seat must not fall through to a plain `end`, which
+        # Talvan would read as the run finishing without an error.
+        self.lock("lane1")
+        self.lock("lane2")
+        self.mock.queue_session("Fix the header row in ENG-412")
+        self.mock.end_failures = 1
+
+        self.seat_with_lanes().run_forever(once=True)
+
+        self.assertEqual(self.mock.step_bodies(), [], "no turn ran with no lane")
+        self.assertGreaterEqual(len(self.mock.ended_bodies), 2,
+                                "the failed ending was given back again")
+        last = self.mock.ended_bodies[-1]
+        self.assertIn("No lane could be reset", last.get("error") or "")
+        self.assertEqual(self.mock.session["state"], "failed")
 
     def test_an_extra_locked_lane_is_tried_and_reported(self):
         # lane1 is locked; lane2 is the only one left and resets clean. The run works there.
