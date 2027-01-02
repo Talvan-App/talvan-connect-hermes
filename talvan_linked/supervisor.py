@@ -1486,6 +1486,28 @@ class Seat:
             log.debug("end %s with an error: %s", run, stop.message)
             return False
 
+    def _rescue_step(self, run: str, ctx: dict, session: dict, rescue: dict,
+                     branch: str) -> Optional[dict]:
+        """Say on the issue, in one step of this run, what a resume had to save (ENG-117).
+
+        The step carries one ``tracker_comment_issue`` call that Talvan runs for the run; no
+        model turn is spent. Returns the step's answer, or None when the session names no issue.
+        """
+        issue = workspace_mod.issue_identifier(str(ctx.get("task") or ""),
+                                               str(session.get("title") or ""))
+        call = workspace_mod.rescue_note(rescue, issue, branch)
+        if not call:
+            return None
+        step_no = int(session.get("steps") or 0) + 1
+        out = self.client.step(run, step_no, "", [call])  # type: ignore[union-attr]
+        self.status.bump("steps")
+        self.status.update_run(run, last_step_at=now_iso(),
+                               session_state=out.get("state") or "working")
+        record("workspace.rescued", run=run, step=step_no, commits=rescue.get("commits"),
+               branch=rescue.get("branch"), failed=bool(rescue.get("failed")),
+               results=_slim_results(out.get("results")))
+        return out
+
     def _refuse(self, run: str, ctx: dict, session: dict, refusal: dict) -> None:
         """A wake from someone who is not the owner: nothing runs, and nobody is left guessing.
 
@@ -1539,6 +1561,10 @@ class Seat:
         posted = False
         ended_early = False
         lost_error: Optional[TurnError] = None
+        # The line a run was refused with before its turn (a shadowed GitHub token): kept for
+        # the finally so the ending carries the reason and is retried with it, never closed as a
+        # plain answer (ENG-228).
+        refused_error: Optional[str] = None
         # The coding seat's workspace for this run (ENG-71, ENG-84): a lane, its branch and
         # the run's GitHub token. None when the run has no repository or no lanes are set.
         ws: Optional[dict] = None
@@ -1591,6 +1617,9 @@ class Seat:
                         "branch_prefix": workspace_mod.seat_prefix(str(agent.get("handle") or ""))
                     }
                     try:
+                        # Before any git call: a token the profile's .env would replace must stop
+                        # the run here, not inside the turn as a pull request opened as the person.
+                        workspace_mod.guard_run_token(gh)
                         ws = workspace_mod.prepare(
                             lane.path, gh, resume=bool(meta.get("resume")),
                             prev_workspace=meta.get("workspace") or {}, run=run,
@@ -1613,6 +1642,68 @@ class Seat:
                                    next="Talvan: link the repo to the issue's team, press "
                                         "Protect main, and give the app Contents: write and "
                                         "Administration: write")
+                        rescue = ws.get("rescue") or {}
+                        if rescue and on_issue:
+                            try:
+                                out = self._rescue_step(run, ctx, session, rescue,
+                                                        str(ws.get("branch") or ""))
+                                if out is not None:
+                                    session = {**session,
+                                               "steps": int(session.get("steps") or 0) + 1}
+                                    steps = max(steps, 1)
+                                    posted = True
+                            except TalvanError as exc:
+                                log.warning("run %s: could not note the rescue on the issue: %s",
+                                            run, exc.message)
+                    except workspace_mod.RescueError as exc:
+                        # Local commits live only on this machine and could not be saved: stop,
+                        # leave the lane as it is, and say so on the issue (ENG-117).
+                        log.warning("run %s: could not save local commits: %s", run, exc)
+                        record("workspace.rescue_failed", run=run, commits=exc.commits,
+                               branch=exc.branch, target=exc.target, error=str(exc)[:300])
+                        if on_issue:
+                            try:
+                                out = self._rescue_step(
+                                    run, ctx, session,
+                                    {"commits": exc.commits, "branch": exc.target,
+                                     "failed": True, "error": str(exc)},
+                                    exc.branch)
+                                if out is not None:
+                                    posted = True
+                            except TalvanError as note_err:
+                                log.warning("run %s: could not note the unsaved commits: %s",
+                                            run, note_err.message)
+                        lane.release()
+                        lane = None
+                        try:
+                            self.client.end(run, error=str(exc)[:400])  # type: ignore[union-attr]
+                        except TalvanError as stop:
+                            log.warning("run %s: end after the failed rescue: %s",
+                                        run, stop.message)
+                        session_state = "failed"
+                        ended_early = True
+                        return
+                    except workspace_mod.TokenShadowed as exc:
+                        # Not a lane to run without: with no lane the turn would fall back to this
+                        # machine's own credentials, which is the shadow itself. End the run with
+                        # the line to delete, and leave the lane free for the next one.
+                        log.error("run %s: %s", run, exc)
+                        record("workspace.token_shadowed", run=run, error=str(exc)[:300])
+                        self.status.update_run(run, last_error=f"token shadowed: {exc}"[:300])
+                        lane.release()
+                        lane = None
+                        ws = None
+                        extra_env = None
+                        lane_cwd = None
+                        try:
+                            self.client.end(run, error=str(exc))  # type: ignore[union-attr]
+                            ended_early = True
+                        except TalvanError as end_exc:
+                            # Try once more in the finally with the same reason: a plain end
+                            # there would read to the person as answered (ENG-228).
+                            log.warning("run %s: could not end it as refused (%s)", run, end_exc.message)
+                            refused_error = str(exc)
+                        return
                     except workspace_mod.WorkspaceError as exc:
                         log.warning("run %s: workspace not ready: %s", run, exc)
                         record("workspace.failed", run=run, error=str(exc)[:300])
@@ -1706,7 +1797,16 @@ class Seat:
                    cancelled=hb.cancel_reason, finished=finished)
             self.status.end_run(run)
             if not ended_early:
-                if lost_error is not None:
+                if refused_error is not None:
+                    # The refusal's ending did not land: one more try with the same reason, and
+                    # if that fails too leave the run open so Talvan can fail it, never a plain
+                    # end that would read as answered (ENG-228).
+                    try:
+                        self.client.end(run, error=refused_error, workspace=ws)  # type: ignore[union-attr]
+                    except TalvanError as exc:
+                        log.warning("run %s: could not record the refusal (%s); leaving the run "
+                                    "open rather than closing it as answered", run, exc.message)
+                elif lost_error is not None:
                     # A model failure that has not been recorded yet: one more try with the same
                     # reason and model_error, and if that fails too, leave the run open so Talvan
                     # can fail it. A plain end here would read as answered (ENG-109).
