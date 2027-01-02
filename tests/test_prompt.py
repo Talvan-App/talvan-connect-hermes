@@ -107,11 +107,19 @@ class BuildPrompt(unittest.TestCase):
     def test_an_issue_note_is_three_parts_and_a_refusal_asks_again(self):
         # ENG-77: the note on an issue is one line, a short body and `details`; the server
         # checks the summary, and the seat passes the identifiers to `details` on the retry.
+        # ENG-327: the brief keeps the shape and drops the counts the server itself refuses with.
         brief = build_prompt(self.ctx)
-        self.assertIn("the note is three parts", brief)
+        self.assertIn("write its note in three parts", brief)
         self.assertIn("`details`", brief)
         self.assertIn("ask once more", brief)
         self.assertNotIn("Plain, short", brief)
+
+    def test_the_brief_does_not_repeat_the_note_shape_counts(self):
+        # ENG-327: Talvan refuses a note and names its own counts; the brief says the shape only.
+        brief = build_prompt(self.ctx)
+        for counted in ("words a sentence", "words a paragraph", "4000 characters",
+                        "written over 3 times", "empty note"):
+            self.assertNotIn(counted, brief)
 
     def test_a_refused_note_comes_back_with_its_counts_and_asks_again(self):
         # ENG-77: the brief says so under the results, so the run posts its note on the retry
@@ -138,6 +146,109 @@ class BuildPrompt(unittest.TestCase):
     def test_a_note_that_went_in_is_not_asked_for_again(self):
         brief = build_prompt(self.ctx, results=[{"call_id": "call_1", "ok": True, "output": {"id": "c_1"}}])
         self.assertNotIn("Talvan refused your note", brief)
+
+
+class ToolLine(unittest.TestCase):
+    """ENG-327: one line per offered tool, no JSON schema in the brief."""
+
+    tools = [
+        {
+            "name": "tracker_create_issue",
+            "description": ("Creates an issue. Team, status, project and labels go by name or id; the "
+                            "team is optional, and status goes to Backlog."),
+            "schema": {
+                "type": "object",
+                "properties": {"title": {"type": "string"}, "summary": {"type": "string"},
+                               "labels": {"type": "array"}, "idempotency_key": {"type": "string"}},
+                "required": ["title"],
+            },
+        },
+        {"name": "tracker_list_teams", "description": "Teams with their keys and statuses.",
+         "schema": {"type": "object", "properties": {}}},
+    ]
+    ctx = {"session": {"title": "t"}, "tools": tools}
+
+    def block(self, ctx=None):
+        brief = build_prompt(ctx or self.ctx)
+        start = brief.index("## What you may ask Talvan to do\n")
+        end = brief.index("\n\n## How to answer", start)
+        return brief[start:end]
+
+    def test_one_line_per_tool_with_args_and_question_marks_for_optional(self):
+        lines = self.block().splitlines()
+        self.assertEqual(lines[0], "## What you may ask Talvan to do")
+        self.assertEqual(lines[2], "tracker_create_issue(title, summary?, labels?, idempotency_key?) — "
+                                   "Creates an issue.")
+        self.assertEqual(lines[3], "tracker_list_teams() — Teams with their keys and statuses.")
+        self.assertEqual(len(lines), 4)
+
+    def test_the_block_is_not_a_json_schema(self):
+        block = self.block()
+        self.assertNotIn('"input"', block)
+        self.assertNotIn('"properties"', block)
+        self.assertNotIn('"required"', block)
+        self.assertNotIn("```", block)
+        for line in block.splitlines()[2:]:
+            self.assertIn(" — ", line)
+
+    def test_a_long_sentence_is_cut_to_one_line_and_a_missing_args_schema_still_renders(self):
+        long = {"name": "tracker_update_issues", "description": "Changes up to 50 issues at once. " + "x " * 200,
+                "schema": {"type": "object", "properties": {"issues": {"type": "array"}},
+                           "required": ["issues"]}}
+        plain = {"name": "finish", "description": ""}
+        ctx = {"session": {"title": "t"}, "tools": [long, plain]}
+        lines = self.block(ctx).splitlines()[2:]
+        self.assertTrue(lines[0].startswith("tracker_update_issues(issues) — Changes up to 50 issues"))
+        self.assertLessEqual(len(lines[0].split(" — ")[1]), 90)
+        self.assertEqual(lines[1], "finish()")
+
+    def test_no_tools_renders_a_plain_none(self):
+        self.assertEqual(self.block({"session": {"title": "t"}}).splitlines()[2], "(none)")
+
+
+class OfferedToolsBrief(unittest.TestCase):
+    """ENG-327: a measured seat brief has no schema block and stays under 12,000 characters."""
+
+    fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "fixtures", "offered-tools-eng327.json")
+
+    @classmethod
+    def setUpClass(cls):
+        with open(cls.fixture, encoding="utf-8") as fh:
+            cls.tools = json.load(fh)
+
+    def brief(self, tools):
+        return build_prompt({"session": {"title": "ENG-327", "product": "tracker"},
+                             "tools": tools})
+
+    def section(self, brief: str) -> str:
+        start = brief.index("## What you may ask Talvan to do\n")
+        end = brief.index("\n\n## How to answer", start)
+        return brief[start:end]
+
+    def test_the_real_offer_is_one_line_each_and_under_4000_characters(self):
+        # The 26 tools this seat's own wake carried: the JSON block was 42,722 characters.
+        self.assertEqual(len(self.tools), 26)
+        block = self.section(self.brief(self.tools))
+        self.assertNotIn('"input"', block)
+        self.assertNotIn('"properties"', block)
+        self.assertNotIn('"required"', block)
+        self.assertLessEqual(len(block), 4000, len(block))
+        self.assertEqual(len(block.splitlines()) - 2, len(self.tools))
+
+    def test_the_whole_brief_with_the_measured_non_tool_text_stays_under_12000(self):
+        # Measured on this seat's own wake (48559 chars): 42722 was the tool section, so 5837 is
+        # everything else in a real brief. The tool section is the only part this change touches.
+        measured_non_tool = 5837
+        self.assertLessEqual(measured_non_tool + len(self.section(self.brief(self.tools))), 12000)
+
+    def test_the_ten_tool_trimmed_set_is_under_4000_characters(self):
+        keep = {"set_plan", "ask", "remember", "say", "finish", "tracker_create_issue",
+                "tracker_search_issues", "tracker_comment_issue", "tracker_delegate_issue",
+                "tracker_get_issue"}
+        tools = [t for t in self.tools if t["name"] in keep]
+        self.assertEqual(len(tools), 10)
+        self.assertLessEqual(len(self.section(self.brief(tools))), 4000)
 
 
 if __name__ == "__main__":

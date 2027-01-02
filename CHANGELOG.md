@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.4 — 2027-01-02
+
+A seat's brief lists its tools one line each instead of pasting their JSON schemas (ENG-327).
+
+- **One line per tool**: `name(arg, arg?) — one sentence`, args from the tool's schema
+  properties, `?` on the optional ones, the description cut to its first sentence at 90
+  characters. The 26 tools this seat's own wake offered were 42,722 characters of pretty JSON;
+  one line each is 3,829, and the whole brief drops from 48,559 to 9,666 characters.
+- **No counts in the brief**: the sentence repeating the note-shape counts (words a sentence,
+  paragraph, repeats, characters) is gone; the three-part note shape and the refusal retry stay.
+  Talvan's own refusal still names the counts when a note breaks the rule.
+
 ## 0.12.1 — 2026-12-31
 
 A turn that starts while the Hermes gateway is restarting waits for it and answers after the restart, instead of failing the run and spending the review round (ENG-294).
