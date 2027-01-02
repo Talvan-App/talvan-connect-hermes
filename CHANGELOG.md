@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.12.5 — 2027-01-02
+
+A lane that will not reset no longer starts a turn with no lane (ENG-312).
+
+- **The blocking file is named.** `workspace.blocked_path` reads the path out of git's own
+  message (a leftover `index.lock`, or an untracked file a checkout refused to overwrite);
+  `WorkspaceError` carries it as `blocker` and keeps git's stderr.
+- **The next free lane is tried.** A lane that fails `prepare` is skipped and another is
+  claimed; the log line and `workspace.failed` record name the lane and the blocker.
+- **No lane works: the run ends failed through the failed-turn path.** Instead of `lane=None`
+  and a turn with `cwd` unset, the run ends with a plain sentence naming the file and saying
+  nothing ran; `workspace.no_lane` and `turn.failed` (`failure_kind=no_lane`) go on the events
+  record. It ends the same way a stopped turn does, so the reason is on the seat's run record
+  and a refused ending is given back again, never closed as an answer. No step is posted: no
+  turn ran, and Talvan's `Not started: No lane could be reset: <file> blocked lane1…` line
+  carries the reason on the run and on the issue.
+- **Main's lane checks still run inside the retry.** A shadowed GitHub token refuses the run
+  (ENG-228), a failed rescue push stops it (ENG-117), and a full disk ends it with the disk
+  message (ENG-287) instead of trying the next lane.
+- **Tests**: `tests/test_workspace_lane.py` (blocker parsing, stderr kept) and
+  `tests/test_lane_reset.py` (fall-over to lane2; every lane blocked ends the wake with the
+  file named and no turn; a refused ending is given back again).
+
 ## 0.12.4 — 2027-01-02
 
 A seat's brief lists its tools one line each instead of pasting their JSON schemas (ENG-327).

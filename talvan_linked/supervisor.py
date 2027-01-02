@@ -1644,6 +1644,78 @@ class Seat:
             log.debug("end %s with an error: %s", run, stop.message)
             return False
 
+    def _claim_lane(self, run: str, ctx: dict, session: dict,
+                    github: Optional[dict], gh: dict, meta: dict, hb) -> tuple:
+        """Claim a lane that resets and cut its branch (ENG-312).
+
+        A lane that will not reset is named with the file that blocked it and left alone; the
+        next free lane is tried. When none is left, returns lane None and the caller puts the
+        wake back with the reason. Returns (lane, ws, extra_env, lane_cwd, cancelled, failures).
+
+        A token shadowed by the profile's .env (ENG-228), a failed rescue push (ENG-117) or a
+        full disk (ENG-287) ends the run instead of trying another lane: the lane is released
+        and the exception is re-raised for drive() to tell the person.
+        """
+        failures: list[dict] = []
+        try:
+            pool = workspace_mod.LanePool(self.settings.lanes_dir)
+        except workspace_mod.WorkspaceError as exc:
+            log.warning("run %s: no lane: %s", run, exc)
+            record("workspace.failed", run=run, error=str(exc)[:300])
+            return None, None, None, None, False, [{"lane": "", "blocker": "",
+                                                     "error": str(exc)[:300]}]
+        skipped: set[str] = set()
+        while True:
+            lane = pool.acquire(cancel=hb.cancel_event, skip=skipped)
+            if lane is None:
+                break
+            try:
+                # Before any git call: a token the profile's .env would replace must stop
+                # the run here, not inside the turn as a pull request opened as the person.
+                workspace_mod.guard_run_token(gh)
+                ws = workspace_mod.prepare(
+                    lane.path, gh, resume=bool(meta.get("resume")),
+                    prev_workspace=meta.get("workspace") or {}, run=run,
+                    task=str(ctx.get("task") or ""),
+                    title=str(session.get("title") or ""), settings=self.settings)
+                if not github:
+                    ws = {**ws, "no_github": True}
+                lane_cwd = str(lane.path)
+                extra_env = workspace_mod.turn_env(gh, ws, lane.path)
+                hb.set_workspace(ws)
+                record("workspace.ready", run=run, branch=ws.get("branch"),
+                       lane=lane.name, host=ws.get("host"), token=bool(github))
+                if not github:
+                    log.warning(
+                        "run %s: no GitHub token in the run context; using lane %s on "
+                        "branch %s with this machine's own credentials", run, lane.name,
+                        ws.get("branch"))
+                    record("workspace.no_github", run=run, branch=ws.get("branch"),
+                           next="Talvan: link the repo to the issue's team, press "
+                                "Protect main, and give the app Contents: write and "
+                                "Administration: write")
+                return lane, ws, extra_env, lane_cwd, False, failures
+            except (workspace_mod.RescueError, workspace_mod.TokenShadowed):
+                # The run must stop, not move to another lane: leave this lane free for the
+                # next run and let drive() end the run with the reason (ENG-117, ENG-228).
+                lane.release()
+                raise
+            except workspace_mod.WorkspaceError as exc:
+                lane.release()
+                if disk.looks_full(str(exc)) or disk.cramped():
+                    # A full disk breaks every lane's git writes: stop here and let drive()
+                    # tell the person in plain words (ENG-287).
+                    raise
+                blocker = str(getattr(exc, "blocker", "") or "")
+                log.warning("run %s: lane %s would not reset%s: %s", run, lane.name,
+                            f" (blocked by {blocker})" if blocker else "", exc)
+                record("workspace.failed", run=run, lane=lane.name, blocker=blocker,
+                       error=str(exc)[:300])
+                failures.append({"lane": lane.name, "blocker": blocker,
+                                 "error": str(exc)[:300]})
+                skipped.add(lane.name)
+        return None, None, None, None, hb.cancel_event.is_set(), failures
+
     def _rescue_step(self, run: str, ctx: dict, session: dict, rescue: dict,
                      branch: str) -> Optional[dict]:
         """Say on the issue, in one step of this run, what a resume had to save (ENG-117).
@@ -1789,126 +1861,99 @@ class Seat:
             origin = session.get("origin") if isinstance(session.get("origin"), dict) else {}
             on_issue = origin.get("kind") == "tracker_issue"
             if self.settings.lanes_dir and (github or on_issue):
+                gh = github or {
+                    "branch_prefix": workspace_mod.seat_prefix(str(agent.get("handle") or ""))
+                }
                 try:
-                    pool = workspace_mod.LanePool(self.settings.lanes_dir)
-                    lane = pool.acquire(cancel=hb.cancel_event)
+                    lane, ws, extra_env, lane_cwd, cancelled, lane_failures = self._claim_lane(
+                        run, ctx, session, github, gh, meta, hb)
+                except workspace_mod.RescueError as exc:
+                    # Local commits live only on this machine and could not be saved: stop,
+                    # leave the lane as it is, and say so on the issue (ENG-117).
+                    log.warning("run %s: could not save local commits: %s", run, exc)
+                    record("workspace.rescue_failed", run=run, commits=exc.commits,
+                           branch=exc.branch, target=exc.target, error=str(exc)[:300])
+                    if on_issue:
+                        try:
+                            out = self._rescue_step(
+                                run, ctx, session,
+                                {"commits": exc.commits, "branch": exc.target,
+                                 "failed": True, "error": str(exc)},
+                                exc.branch)
+                            if out is not None:
+                                posted = True
+                        except TalvanError as note_err:
+                            log.warning("run %s: could not note the unsaved commits: %s",
+                                        run, note_err.message)
+                    try:
+                        self.client.end(run, error=str(exc)[:400])  # type: ignore[union-attr]
+                    except TalvanError as stop:
+                        log.warning("run %s: end after the failed rescue: %s",
+                                    run, stop.message)
+                    session_state = "failed"
+                    ended_early = True
+                    return
+                except workspace_mod.TokenShadowed as exc:
+                    # Not a lane to run without: with no lane the turn would fall back to this
+                    # machine's own credentials, which is the shadow itself. End the run with
+                    # the line to delete, and leave the lane free for the next one.
+                    log.error("run %s: %s", run, exc)
+                    record("workspace.token_shadowed", run=run, error=str(exc)[:300])
+                    self.status.update_run(run, last_error=f"token shadowed: {exc}"[:300])
+                    try:
+                        self.client.end(run, error=str(exc))  # type: ignore[union-attr]
+                        ended_early = True
+                    except TalvanError as end_exc:
+                        # Try once more in the finally with the same reason: a plain end
+                        # there would read to the person as answered (ENG-228).
+                        log.warning("run %s: could not end it as refused (%s)", run, end_exc.message)
+                        refused_error = str(exc)
+                    return
                 except workspace_mod.WorkspaceError as exc:
-                    log.warning("run %s: no lane: %s", run, exc)
+                    # A plain reset failure is handled inside _claim_lane, which names the
+                    # blocking file and tries the next lane (ENG-312). Only a full disk ends
+                    # the run here before any turn (ENG-287).
+                    log.warning("run %s: workspace not ready: %s", run, exc)
                     record("workspace.failed", run=run, error=str(exc)[:300])
-                    lane = None
-                if lane is None and hb.cancel_event.is_set():
+                    err = TurnError(disk.disk_error_text(), kind="disk")
+                    log.error("run %s: %s", run, err)
+                    ended_early = self._fail_turn(run, err, session, ctx=ctx)
+                    lost_error = err
+                    session_state = "failed"
+                    return
+                if cancelled:
                     log.info("run %s: cancelled while waiting for a lane", run)
                     return
-                if lane is not None:
-                    gh = github or {
-                        "branch_prefix": workspace_mod.seat_prefix(str(agent.get("handle") or ""))
-                    }
+                if lane is None:
+                    # No lane would reset: never start a turn with no lane (ENG-312). The run
+                    # ends through the same failed path a stopped turn takes, so the seat's
+                    # status records the reason and a failed ending is given back the same way.
+                    # No step is posted: no turn ran, and Talvan's ending carries the reason.
+                    reason = workspace_mod.no_lane_reason(lane_failures)
+                    log.warning("run %s: %s", run, reason)
+                    record("workspace.no_lane", run=run, reason=reason,
+                           failures=lane_failures)
+                    lane_error = TurnError(reason, kind="no_lane")
+                    ended_early = self._fail_turn(run, lane_error, session)
+                    # If that ending did not land, the finally retries it with the same reason
+                    # rather than closing the run as answered (ENG-109).
+                    lost_error = lane_error
+                    session_state = "failed"
+                    return
+                ctx = {**ctx, "talvan_workspace": ws, "wake": meta}
+                rescue = ws.get("rescue") or {}
+                if rescue and on_issue:
                     try:
-                        # Before any git call: a token the profile's .env would replace must stop
-                        # the run here, not inside the turn as a pull request opened as the person.
-                        workspace_mod.guard_run_token(gh)
-                        ws = workspace_mod.prepare(
-                            lane.path, gh, resume=bool(meta.get("resume")),
-                            prev_workspace=meta.get("workspace") or {}, run=run,
-                            task=str(ctx.get("task") or ""),
-                            title=str(session.get("title") or ""), settings=self.settings)
-                        if not github:
-                            ws = {**ws, "no_github": True}
-                        lane_cwd = str(lane.path)
-                        extra_env = workspace_mod.turn_env(gh, ws, lane.path)
-                        hb.set_workspace(ws)
-                        ctx = {**ctx, "talvan_workspace": ws, "wake": meta}
-                        record("workspace.ready", run=run, branch=ws.get("branch"),
-                               lane=lane.name, host=ws.get("host"), token=bool(github))
-                        if not github:
-                            log.warning(
-                                "run %s: no GitHub token in the run context; using lane %s on "
-                                "branch %s with this machine's own credentials", run, lane.name,
-                                ws.get("branch"))
-                            record("workspace.no_github", run=run, branch=ws.get("branch"),
-                                   next="Talvan: link the repo to the issue's team, press "
-                                        "Protect main, and give the app Contents: write and "
-                                        "Administration: write")
-                        rescue = ws.get("rescue") or {}
-                        if rescue and on_issue:
-                            try:
-                                out = self._rescue_step(run, ctx, session, rescue,
-                                                        str(ws.get("branch") or ""))
-                                if out is not None:
-                                    session = {**session,
-                                               "steps": int(session.get("steps") or 0) + 1}
-                                    steps = max(steps, 1)
-                                    posted = True
-                            except TalvanError as exc:
-                                log.warning("run %s: could not note the rescue on the issue: %s",
-                                            run, exc.message)
-                    except workspace_mod.RescueError as exc:
-                        # Local commits live only on this machine and could not be saved: stop,
-                        # leave the lane as it is, and say so on the issue (ENG-117).
-                        log.warning("run %s: could not save local commits: %s", run, exc)
-                        record("workspace.rescue_failed", run=run, commits=exc.commits,
-                               branch=exc.branch, target=exc.target, error=str(exc)[:300])
-                        if on_issue:
-                            try:
-                                out = self._rescue_step(
-                                    run, ctx, session,
-                                    {"commits": exc.commits, "branch": exc.target,
-                                     "failed": True, "error": str(exc)},
-                                    exc.branch)
-                                if out is not None:
-                                    posted = True
-                            except TalvanError as note_err:
-                                log.warning("run %s: could not note the unsaved commits: %s",
-                                            run, note_err.message)
-                        lane.release()
-                        lane = None
-                        try:
-                            self.client.end(run, error=str(exc)[:400])  # type: ignore[union-attr]
-                        except TalvanError as stop:
-                            log.warning("run %s: end after the failed rescue: %s",
-                                        run, stop.message)
-                        session_state = "failed"
-                        ended_early = True
-                        return
-                    except workspace_mod.TokenShadowed as exc:
-                        # Not a lane to run without: with no lane the turn would fall back to this
-                        # machine's own credentials, which is the shadow itself. End the run with
-                        # the line to delete, and leave the lane free for the next one.
-                        log.error("run %s: %s", run, exc)
-                        record("workspace.token_shadowed", run=run, error=str(exc)[:300])
-                        self.status.update_run(run, last_error=f"token shadowed: {exc}"[:300])
-                        lane.release()
-                        lane = None
-                        ws = None
-                        extra_env = None
-                        lane_cwd = None
-                        try:
-                            self.client.end(run, error=str(exc))  # type: ignore[union-attr]
-                            ended_early = True
-                        except TalvanError as end_exc:
-                            # Try once more in the finally with the same reason: a plain end
-                            # there would read to the person as answered (ENG-228).
-                            log.warning("run %s: could not end it as refused (%s)", run, end_exc.message)
-                            refused_error = str(exc)
-                        return
-                    except workspace_mod.WorkspaceError as exc:
-                        log.warning("run %s: workspace not ready: %s", run, exc)
-                        record("workspace.failed", run=run, error=str(exc)[:300])
-                        lane.release()
-                        lane = None
-                        ws = None
-                        extra_env = None
-                        lane_cwd = None
-                        if disk.looks_full(str(exc)) or disk.cramped():
-                            # A full disk breaks the lane's git writes before the turn even
-                            # starts. Tell the person in plain words instead of running the
-                            # turn without its lane (ENG-287).
-                            err = TurnError(disk.disk_error_text(), kind="disk")
-                            log.error("run %s: %s", run, err)
-                            ended_early = self._fail_turn(run, err, session, ctx=ctx)
-                            lost_error = err
-                            session_state = "failed"
-                            return
+                        out = self._rescue_step(run, ctx, session, rescue,
+                                                str(ws.get("branch") or ""))
+                        if out is not None:
+                            session = {**session,
+                                       "steps": int(session.get("steps") or 0) + 1}
+                            steps = max(steps, 1)
+                            posted = True
+                    except TalvanError as exc:
+                        log.warning("run %s: could not note the rescue on the issue: %s",
+                                    run, exc.message)
             if self.settings.thread_continue and session.get("id"):
                 continue_name = f"talvan-{session['id']}"
             while not self.stop_event.is_set() and not hb.cancel_event.is_set():
