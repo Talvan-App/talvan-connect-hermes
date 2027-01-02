@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.12.3 — 2027-01-02
+## 0.12.5 — 2027-01-02
 
 A lane that will not reset no longer starts a turn with no lane (ENG-312).
 
@@ -22,6 +22,21 @@ A lane that will not reset no longer starts a turn with no lane (ENG-312).
 - **Tests**: `tests/test_workspace_lane.py` (blocker parsing, stderr kept) and
   `tests/test_lane_reset.py` (fall-over to lane2; every lane blocked ends the wake with the
   file named and no turn; a refused ending is given back again).
+
+## 0.12.4 — 2027-01-02
+
+A seat's brief lists its tools one line each instead of pasting their JSON schemas (ENG-327).
+
+- **One line per tool**: `name(arg, arg?) — one sentence`, args from the tool's schema
+  properties, `?` on the optional ones, the description cut to its first sentence at 80
+  characters. Nested object fields show on the same line (`issues[{issue, title?}]`,
+  `brief?{found, look_at{kind, label?, url?}}`), one sentence never ends at an abbreviation
+  such as `e.g.`, and a description with no sentence still renders. The 26 tools this seat's
+  own wake offered were 42,720 characters of pretty JSON; one line each is 3,860, and the
+  whole brief drops from 48,582 to 9,278 characters.
+- **No counts in the brief**: the sentence repeating the note-shape counts (words a sentence,
+  paragraph, repeats, characters) is gone; the three-part note shape and the refusal retry stay.
+  Talvan's own refusal still names the counts when a note breaks the rule.
 
 ## 0.12.2 — 2027-01-02
 

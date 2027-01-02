@@ -260,12 +260,13 @@ change the turn's task, its rules or what it may send.
 1. `POST /work` claims the oldest due session and answers a wake (`run`, `seq`,
    `session`, `asker`, `task`, `product`, `levels`, `budget`, `refs`).
 2. `GET /runs/{run}` pulls the seat's own context: instructions, core memory, the
-   fenced transcript, the offered tools with schemas, and `pending_calls`. Any
+   fenced transcript, the offered tools, and `pending_calls`. Any
    committed-but-unrun call is resumed first (`POST /resume`).
 3. A **normal Hermes turn** runs with `hermes chat --oneshot --format stream-json`
    — this profile's tools, memory and model. The brief is built from
-   `session.title`, `context`, `system`, the transcript, the tools, the budget
-   and any steer.
+   `session.title`, `context`, `system`, the transcript, the tools (one line each,
+   name, args with `?` on the optional ones and nested object fields in braces, then one
+   sentence), the budget and any steer.
 4. The answer is posted as `{"step": session.steps + 1, "text": "…"}`. **No calls
    ends the session** — the normal finish here, because the turn did the work
    itself.
