@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.6 — 2027-01-02
+
+Each Hermes profile gets its own launchd job, so a second profile no longer overwrites the first (ENG-315).
+
+- **Profile job names**: the job label and plist path follow the active profile — `ai.hermes.talvan-seat.<profile>` and its own plist. The default profile keeps `ai.hermes.talvan-seat`. The fixed `LABEL` and `PLIST` constants are gone.
+- **Install and state follow the profile**: `install-boot`, `uninstall-boot`, `start`, `stop`, `restart` and `boot` act on the active profile's job only. Doctor reports the job label and plist it checked.
+- **Old shared job cleanup**: installing from a named profile removes the old fixed-label plist only when its `HERMES_HOME` and `HERMES_PROFILE` name that same profile; the default profile's job is never touched.
+- Tests: two profiles install side by side without rewriting each other, status and doctor read the active profile's job, uninstall removes only its own job, and the old shared job is moved only for its own profile.
+
+What to do: update, then run `hermes talvan install-boot` from a named profile that was started under the old shared job, and restart the seat when idle.
+
 ## 0.12.5 — 2027-01-02
 
 A lane that will not reset no longer starts a turn with no lane (ENG-312).
