@@ -811,7 +811,8 @@ def diagnose(turn_check: bool = False) -> dict:
             "it keeps the code it started with. Restart when idle: hermes talvan restart")
     b = boot.status()
     report["boot"] = {"state": b["state"], "loaded": b["loaded"], "pid": b["pid"],
-                      "installed": b["installed"]}
+                      "installed": b["installed"], "label": b.get("label"),
+                      "plist": b.get("plist")}
     if not b["loaded"]:
         report["problems"] += 1
     return report
@@ -872,6 +873,8 @@ def _doctor(turn_check: bool = False, as_json: bool = False) -> int:
     b = report["boot"]
     print(f"Boot agent      {b['state']}, loaded={b['loaded']}, pid={b['pid']}"
           + ("" if b["installed"] else "  (plist not installed)"))
+    if b.get("label"):
+        print(f"                job {b['label']} ({b.get('plist') or 'no plist'})")
     if not b["loaded"]:
         print("                Fix: hermes talvan start")
     for warning in report["warnings"]:

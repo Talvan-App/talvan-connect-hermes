@@ -89,6 +89,14 @@ with launchd's words and the log tail. The plist carries no token — only
 `HERMES_HOME`, `HERMES_PROFILE` and `PATH`; the process reads the profile's 0600
 `.env` itself, so rotating the token does not touch the job.
 
+Each Hermes profile has its own job: the default profile keeps
+`ai.hermes.talvan-seat`, and a named profile uses
+`ai.hermes.talvan-seat.<profile>` with its own plist. `install-boot`, `boot`,
+`start`, `stop`, `restart` and `doctor` act on the active profile's job only, so
+two profiles can keep a seat running on one Mac. Installing from a named profile
+moves a pre-profile job out of the way only when its plist names that same
+profile's home; the default profile's job is never touched.
+
 On Linux or another host, run `hermes talvan run` under your own supervisor:
 
 ```ini
