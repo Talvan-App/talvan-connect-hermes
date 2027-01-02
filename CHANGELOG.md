@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.12.1 — 2026-12-31
+
+A turn that starts while the Hermes gateway is restarting waits for it and answers after the restart, instead of failing the run and spending the review round (ENG-294).
+
+- `hermes_turn.gateway_unavailable` recognises the errors `hermes chat` gives before any session
+  exists while the gateway drains a pending update or starts again (`Gateway draining:
+  update_paused`, `Gateway starting`, `Gateway connection failed; no local fallback`, `Gateway
+  could not start`, `Gateway inaccessible`, ...). Such a turn is `TurnError(kind="gateway")`: no
+  model ran, so it is never reported as a model failure. A mid-turn `Gateway disconnected` stays
+  a failure because its outcome is unknown.
+- `Seat._run_turn_when_gateway_ready` waits out the gateway with its heartbeat keeping the lease
+  alive, backs off between tries (5 s doubling to 30 s), and runs the same brief on the same
+  model once the gateway is back. Waiting does not spend one of the three model attempts, does
+  not move down Talvan's model order, and does not end the run as a model error. A stop or a
+  Talvan cancel during the wait ends at once and gives the run back.
+- Seat status shows the wait: `status.json` `state` and the run's `active` entry read `waiting
+  for the gateway` (`hermes talvan status` prints `Running — waiting for the gateway on
+  “task”.`), and setup/restart treat a waiting seat as working. Heartbeats keep the elapsed
+  progress moving while the turn cannot start.
+- Docs: `README.md` and `docs/architecture.md` (reliability rows). Version 0.12.1.
+
 ## 0.11.4 — 2026-12-30
 
 Throwaway folders and old lane caches no longer fill the Studio disk until turns die (ENG-287).

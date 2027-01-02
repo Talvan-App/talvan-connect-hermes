@@ -53,7 +53,7 @@ from . import thinking
 from . import update as update_mod
 from . import workspace as workspace_mod
 from .config import PLUGIN_ID, Settings, load_settings
-from .hermes_turn import DEFAULT_TIMEOUT, TurnError, rename_session, run_turn
+from .hermes_turn import (DEFAULT_TIMEOUT, TurnError, TurnResult, rename_session, run_turn)
 from . import notes
 from .protocol import Client, Paused, Refused, RunClosed, TalvanError, Transient
 from . import secrets
@@ -78,6 +78,13 @@ UNREADABLE_BLOCK_TEXT = (
 # this reserve, join gets what is left after, so the whole stop stays under launchd's 30 s
 # ExitTimeOut (ENG-105).
 STOP_JOIN_SECONDS = 5.0
+
+# How long the seat waits between tries while the Hermes gateway is restarting (ENG-294). The
+# gateway drains a pending update for up to 30 minutes; a short first wait catches a quick
+# restart and the backoff keeps a long drain from spawning a child every few seconds.
+GATEWAY_RETRY_SECONDS = 5.0
+GATEWAY_RETRY_MAX = 30.0
+GATEWAY_WAIT_POLL = 0.25
 
 
 @dataclass
@@ -552,8 +559,9 @@ class Status:
             self.data["consecutive_errors"] = 0
             active = [r for r in self.data.get("active", []) if r.get("run") != run]
             active.append({"run": run, "session": session, "task": task, "agent": agent,
-                           "state": "working", "thread": None, "started_at": now_iso(),
-                           "last_step_at": None, "last_heartbeat_at": None, "progress": None})
+                           "state": "working", "waiting": None, "thread": None,
+                           "started_at": now_iso(), "last_step_at": None,
+                           "last_heartbeat_at": None, "progress": None})
             self.data["active"] = active
             self.data.update(run=run, session=session, task=task, agent=agent,
                              state="working", last_wake_at=now_iso())
@@ -592,6 +600,27 @@ class Status:
             self._settle_state()
             self._touch()
 
+    def waiting_gateway(self, run: str, waiting: bool, why: str = "") -> None:
+        """Say a run is waiting for a restarting Hermes gateway, and when it is not.
+
+        The heartbeat keeps the lease alive while nothing can run. Showing the wait in ``state``
+        and in the run's own entry makes `hermes talvan status` read `waiting for the gateway`
+        instead of a turn that is thinking, and the active list still says which run it is
+        (ENG-294).
+        """
+        with self._lock:
+            for entry in self.data.get("active", []):
+                if entry.get("run") == run:
+                    entry["waiting"] = "the gateway" if waiting else None
+                    entry["state"] = "waiting for the gateway" if waiting else "working"
+                    if waiting and why:
+                        entry["waiting_reason"] = str(why)[:200]
+                    elif not waiting:
+                        entry.pop("waiting_reason", None)
+                    break
+            self._settle_state()
+            self._touch()
+
     def _settle_state(self) -> None:
         """The one place ``state`` is decided, so the local line and Talvan read the same thing.
 
@@ -599,13 +628,18 @@ class Status:
         issue invisible (the seat read quiet while its threads were failing behind it). Paused,
         refused, error and the rest are a person's or the API's verdict and outrank it, and they
         outrank a run in flight too: a refusal while another run is open is still the reason the
-        seat stopped taking work, so ``working`` must not paint over it.
+        seat stopped taking work, so ``working`` must not paint over it. When every run in flight
+        is waiting for a restarting Hermes gateway, the seat says so instead of `working`.
         """
         if self.data.get("state") in ("starting", "paused", "refused", "error", "stopped",
                                       "no_token"):
             return
-        if self.data.get("active"):
-            self.data["state"] = "working"
+        active = self.data.get("active") or []
+        if active:
+            if all(entry.get("state") == "waiting for the gateway" for entry in active):
+                self.data["state"] = "waiting for the gateway"
+            else:
+                self.data["state"] = "working"
         elif self.data.get("dead"):
             self.data["state"] = "degraded"
         else:
@@ -1071,6 +1105,111 @@ class Seat:
         return ctx
 
     # -- one turn ----------------------------------------------------------
+    def _cancelled(self, heartbeat: Optional["Heartbeat"]) -> bool:
+        """Whether this run must stop now: the seat is stopping or Talvan cancelled the run."""
+        return (self._stopping or self.stop_event.is_set()
+                or (heartbeat is not None and heartbeat.cancel_event.is_set()))
+
+    def _wait_before_gateway_retry(self, seconds: float, heartbeat: Optional["Heartbeat"],
+                                   deadline: float, waiting_since: float) -> None:
+        """Sleep before trying the gateway again, in slices so a stop is heard at once.
+
+        The elapsed progress keeps moving so the session page shows the turn is still alive while
+        no model call can happen.
+        """
+        retry_at = min(time.monotonic() + max(0.0, seconds), deadline)
+        while not self._cancelled(heartbeat):
+            now = time.monotonic()
+            if now >= retry_at:
+                return
+            if heartbeat is not None:
+                heartbeat.set_progress({"elapsed_seconds": int(now - waiting_since),
+                                        "calls": 0, "files": 0})
+            time.sleep(min(GATEWAY_WAIT_POLL, retry_at - now))
+
+    @staticmethod
+    def _gateway_retryable(exc: TurnError) -> bool:
+        """Whether the gateway refused the turn before it did any work.
+
+        Only a refusal before a session starts may be tried again: a turn that already ran a
+        tool, spent tokens or wrote output has side effects and must not replay its brief.
+        """
+        return (exc.kind == "gateway" and not exc.calls and not exc.partial
+                and not exc.usage and not exc.session_id)
+
+    def _run_turn_when_gateway_ready(self, run: str, brief: str, turn_settings: Settings, *,
+                                     step_no: int, asked: Optional[thinking.Model],
+                                     heartbeat: Optional["Heartbeat"], deadline: float,
+                                     step_ceiling: float, continue_name: str = "",
+                                     extra_env: Optional[dict] = None) -> TurnResult:
+        """Run one turn now, or wait out a restarting Hermes gateway and run it once it is back.
+
+        While an update drains the gateway or it starts again, `hermes chat` refuses the turn
+        before any session exists: no model ran, no model-order step was taken and nothing was
+        spent. The seat keeps its lease with the heartbeat, shows `waiting for the gateway`, and
+        tries the same turn again until the step's own deadline (ENG-294).
+        """
+        wait = GATEWAY_RETRY_SECONDS
+        waiting_since: Optional[float] = None
+        waited_gateway = False
+        try:
+            while True:
+                if self._cancelled(heartbeat):
+                    raise TurnError("the Hermes turn was cancelled", kind="cancelled",
+                                    gateway_wait=waited_gateway)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    waited = " while waiting for the Hermes gateway" if waited_gateway else ""
+                    raise TurnError(
+                        f"the Hermes turn was stopped at its {max(1, round(step_ceiling))}s ceiling"
+                        + waited,
+                        kind="ceiling", gateway_wait=waited_gateway)
+                if waiting_since is not None:
+                    # The wait is over and the retried turn is starting: stop saying the seat is
+                    # waiting before the turn's own duration counts as wait (ENG-294).
+                    waited = time.monotonic() - waiting_since
+                    log.info("run %s: the gateway is back after %ds; the turn ran", run,
+                             int(waited))
+                    record("gateway.ready", run=run, step=step_no, waited_seconds=int(waited))
+                    self.status.waiting_gateway(run, False)
+                    waiting_since = None
+                try:
+                    turn = run_turn(
+                        brief, turn_settings,
+                        cancel=heartbeat.cancel_event if heartbeat else None,
+                        timeout=remaining,
+                        progress=heartbeat.set_progress if heartbeat else None,
+                        model=asked.model if asked else None,
+                        provider=asked.provider if asked else None,
+                        continue_name=continue_name, extra_env=extra_env)
+                except TurnError as exc:
+                    if exc.kind == "ceiling" and waited_gateway:
+                        # The last retry was given what was left of the step ceiling and ran out
+                        # of it inside the child: keep the wait in the sentence a person reads and
+                        # keep the partial answer the attempt had produced (ENG-294).
+                        raise TurnError(
+                            f"the Hermes turn was stopped at its {max(1, round(step_ceiling))}s "
+                            "ceiling while waiting for the Hermes gateway",
+                            stderr=exc.stderr, code=exc.code, partial=exc.partial,
+                            kind="ceiling", usage=exc.usage, session_id=exc.session_id,
+                            calls=exc.calls, gateway_wait=True) from None
+                    if not self._gateway_retryable(exc):
+                        raise
+                    if waiting_since is None:
+                        waiting_since = time.monotonic()
+                        waited_gateway = True
+                        log.warning("run %s: the Hermes gateway is not ready (%s); waiting for it",
+                                    run, exc)
+                        record("gateway.waiting", run=run, step=step_no, error=str(exc)[:300])
+                    self.status.waiting_gateway(run, True, str(exc))
+                    self._wait_before_gateway_retry(wait, heartbeat, deadline, waiting_since)
+                    wait = min(GATEWAY_RETRY_MAX, wait * 2)
+                    continue
+                return turn
+        finally:
+            if waiting_since is not None:
+                self.status.waiting_gateway(run, False)
+
     def think(self, run: str, ctx: dict, steers: Optional[list] = None,
               results: Optional[list] = None, step_no: int = 0,
               heartbeat: Optional["Heartbeat"] = None,
@@ -1150,13 +1289,10 @@ class Seat:
                     turn_settings = self._turn_settings(ctx)
                     if cwd:
                         turn_settings = replace(turn_settings, cwd=str(cwd))
-                    turn = run_turn(brief, turn_settings,
-                                    cancel=heartbeat.cancel_event if heartbeat else None,
-                                    timeout=remaining,
-                                    progress=heartbeat.set_progress if heartbeat else None,
-                                    model=asked.model if asked else None,
-                                    provider=asked.provider if asked else None,
-                                    continue_name=continue_name, extra_env=extra_env)
+                    turn = self._run_turn_when_gateway_ready(
+                        run, brief, turn_settings, step_no=step_no, asked=asked,
+                        heartbeat=heartbeat, deadline=deadline, step_ceiling=step_ceiling,
+                        continue_name=continue_name, extra_env=extra_env)
                 except TurnError as exc:
                     if exc.partial:
                         last_partial = exc.partial
@@ -1185,9 +1321,11 @@ class Seat:
                     if not reason or not order or asked is None:
                         # The seat stopped this turn, Hermes would not start, or there is no next
                         # model to move to: the run ends saying why, keeping any switches or
-                        # earlier attempt usage already spent on this step.
-                        raise _stop_error(exc, asked,
-                                          ran_model=(exc.kind not in ("start", "disk"))) from None
+                        # earlier attempt usage already spent on this step. A ceiling reached
+                        # while waiting for the gateway called no model, so it is booked as such,
+                        # and a disk error named no model either.
+                        ran_model = exc.kind not in ("start", "disk") and not exc.gateway_wait
+                        raise _stop_error(exc, asked, ran_model=ran_model) from None
                     attempt_usage = (thinking.usage_report(exc.usage, models, asked)
                                      if exc.usage else {})
                     attempts.append(attempt_usage or thinking.unknown_usage())
@@ -1783,8 +1921,9 @@ class Seat:
                                       cwd=lane_cwd, extra_env=extra_env,
                                       continue_name=continue_name)
                 except TurnError as exc:
-                    if hb.cancel_event.is_set():
-                        log.info("run %s: the turn was stopped (%s)", run, hb.cancel_reason)
+                    if hb.cancel_event.is_set() or exc.kind == "cancelled":
+                        log.info("run %s: the turn was stopped (%s)", run,
+                                 hb.cancel_reason or "the seat is stopping")
                         return
                     log.error("run %s: %s", run, exc)
                     ended_early = self._fail_turn(run, exc, session,
