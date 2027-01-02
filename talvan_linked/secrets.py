@@ -9,7 +9,7 @@ argv, or a log line.
 
 Resolution order, first hit wins:
   1. TALVAN_RUNTIME_TOKEN in the environment (Hermes hydrates it from .env)
-  2. TALVAN_RUNTIME_TOKEN=... in <HERMES_HOME>/.env
+  2. TALVAN_RUNTIME_TOKEN=... in the active profile's .env (or <HERMES_HOME>/.env)
   3. macOS Keychain item, service "talvan-linked-seat", account "runtime-token"
   4. <plugin data>/token (0600) -- written only when 2 and 3 are unavailable
 """
@@ -35,6 +35,18 @@ class TokenError(RuntimeError):
 
 
 def hermes_home() -> Path:
+    # A turn's plugin tool runs in the gateway process, whose HERMES_HOME is the default
+    # ~/.hermes while the Hermes scope names the seat's profile (patch, ...). Ask Hermes for
+    # the active profile home first, so a profile .env is found beside the profile's
+    # plugin-data instead of the default .env, which has no token (ENG-293).
+    try:
+        from hermes_constants import get_hermes_home  # type: ignore
+
+        home = get_hermes_home()
+        if home:
+            return Path(home)
+    except Exception:
+        pass
     return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
 
 
@@ -50,9 +62,10 @@ def env_candidates() -> list[Path]:
     the file has to be found without help from the shell that stored it.
     """
     home = hermes_home()
-    profile = (os.environ.get("HERMES_PROFILE") or "").strip()
+    profile = (os.environ.get("HERMES_PROFILE") or os.environ.get("HERMES_SESSION_PROFILE") or "").strip()
     candidates: list[Path] = []
-    if profile and profile not in ("default",):
+    in_profile_home = home.parent.name == "profiles" and bool(profile) and home.name == profile
+    if profile and profile not in ("default",) and not in_profile_home:
         candidates.append(home / "profiles" / profile / ".env")
     candidates.append(home / ".env")
     root = Path.home() / ".hermes"

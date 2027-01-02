@@ -45,7 +45,22 @@ class Answer:
 # One line per offered tool (ENG-327): `name(arg, arg?) — one short sentence`. The JSON schemas
 # were 71,098 characters of a 76,709-character brief; the args and a sentence are enough to pick
 # a tool, and Talvan's refusal names a bad field or value when the call is made.
-TOOL_SENTENCE_CHARS = 90
+TOOL_SENTENCE_CHARS = 80
+# How many levels of nested field names a tool line shows (an object's fields, and one deeper).
+TOOL_NEST_DEPTH = 2
+
+_ABBREVIATIONS = {"e.g.", "i.e.", "etc.", "vs.", "cf.", "approx.", "no.", "incl.", "ex.", "fig."}
+
+
+def _sentence_end(text: str) -> Optional[int]:
+    """Where the first sentence ends: an `.`, `!` or `?` before a space or the end, skipping
+    abbreviations such as `e.g.` so a description is not cut mid-thought."""
+    for match in re.finditer(r"[.!?](?=\s|$)", text):
+        word = re.search(r"[A-Za-z][A-Za-z.]*\.$", text[:match.end()])
+        if word and word.group(0).lower() in _ABBREVIATIONS:
+            continue
+        return match.end()
+    return None
 
 
 def _short_sentence(text: Any) -> str:
@@ -53,9 +68,9 @@ def _short_sentence(text: Any) -> str:
     flat = " ".join(str(text or "").split())
     if not flat:
         return ""
-    end = re.search(r"[.!?](?=\s|$)", flat)
+    end = _sentence_end(flat)
     if end:
-        flat = flat[:end.end()]
+        flat = flat[:end]
     if len(flat) <= TOOL_SENTENCE_CHARS:
         return flat
     cut = flat[:TOOL_SENTENCE_CHARS - 1]
@@ -64,16 +79,39 @@ def _short_sentence(text: Any) -> str:
     return cut.rstrip(",;:—- ") + "…"
 
 
-def _tool_line(tool: dict) -> str:
-    """One tool on one line: its name, its argument names (`?` when optional) and one sentence."""
-    raw_schema = tool.get("schema")
-    schema: dict = raw_schema if isinstance(raw_schema, dict) else {}
+def _nested_names(prop: dict, depth: int) -> str:
+    """Nested field names of an object (`{a, b?}`) or an array of objects (`[{a, b?}]`)."""
+    items = prop.get("items") if isinstance(prop.get("items"), dict) else None
+    if items and isinstance(items.get("properties"), dict):
+        inner, opening, closing = items, "[{", "}]"
+    elif isinstance(prop.get("properties"), dict):
+        inner, opening, closing = prop, "{", "}"
+    else:
+        return ""
+    fields = _arg_names(inner, depth + 1)
+    return f"{opening}{fields}{closing}" if fields else ""
+
+
+def _arg_names(schema: dict, depth: int = 0) -> str:
+    """The schema's argument names in order, `?` on each optional one. Nested object fields
+    show too (`issues[{issue, title?}]`) so a nested argument is not guessed blind."""
     raw_props = schema.get("properties")
     props: dict = raw_props if isinstance(raw_props, dict) else {}
     raw_required = schema.get("required")
     required: list = raw_required if isinstance(raw_required, list) else []
-    args = ", ".join(name if name in required else f"{name}?" for name in props)
-    head = f"{tool.get('name')}({args})"
+    parts: list[str] = []
+    for name, prop in props.items():
+        mark = "" if name in required else "?"
+        nested = _nested_names(prop, depth) if isinstance(prop, dict) and depth < TOOL_NEST_DEPTH else ""
+        parts.append(f"{name}{mark}{nested}")
+    return ", ".join(parts)
+
+
+def _tool_line(tool: dict) -> str:
+    """One tool on one line: its name, its argument names (`?` when optional) and one sentence."""
+    raw_schema = tool.get("schema")
+    schema: dict = raw_schema if isinstance(raw_schema, dict) else {}
+    head = f"{tool.get('name')}({_arg_names(schema)})"
     sentence = _short_sentence(tool.get("description"))
     return f"{head} — {sentence}" if sentence else head
 

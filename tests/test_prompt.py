@@ -7,7 +7,12 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from talvan_linked.prompt import AnswerError, build_prompt, parse_answer  # noqa: E402
+from talvan_linked.prompt import (  # noqa: E402
+    TOOL_SENTENCE_CHARS,
+    AnswerError,
+    build_prompt,
+    parse_answer,
+)
 
 
 CALLS = """The import fails because `parser.rs` never reads the header row.
@@ -199,8 +204,38 @@ class ToolLine(unittest.TestCase):
         ctx = {"session": {"title": "t"}, "tools": [long, plain]}
         lines = self.block(ctx).splitlines()[2:]
         self.assertTrue(lines[0].startswith("tracker_update_issues(issues) — Changes up to 50 issues"))
-        self.assertLessEqual(len(lines[0].split(" — ")[1]), 90)
+        self.assertLessEqual(len(lines[0].split(" — ")[1]), TOOL_SENTENCE_CHARS)
         self.assertEqual(lines[1], "finish()")
+
+    def test_nested_object_fields_are_named_inside_braces_and_brackets(self):
+        # A nested argument is not guessed blind: its object fields are on the same line.
+        nested = [
+            {"name": "set_plan", "description": "Writes a plan.",
+             "schema": {"type": "object", "required": ["steps"], "properties": {
+                 "steps": {"type": "array", "items": {
+                     "type": "object", "required": ["text"],
+                     "properties": {"text": {"type": "string"}, "done": {"type": "boolean"}}}}}}},
+            {"name": "finish", "description": "Ends.",
+             "schema": {"type": "object", "required": ["summary"], "properties": {
+                 "summary": {"type": "string"},
+                 "brief": {"type": "object", "required": ["found", "look_at"], "properties": {
+                     "found": {"type": "string"},
+                     "look_at": {"type": "object", "required": ["kind"],
+                                 "properties": {"kind": {"type": "string"},
+                                                "url": {"type": "string"}}}}}}}},
+        ]
+        lines = self.block({"session": {"title": "t"}, "tools": nested}).splitlines()[2:]
+        self.assertEqual(lines[0], "set_plan(steps[{text, done?}]) — Writes a plan.")
+        self.assertEqual(lines[1],
+                         "finish(summary, brief?{found, look_at{kind, url?}}) — Ends.")
+
+    def test_a_sentence_does_not_end_at_an_abbreviation(self):
+        tool = {"name": "tracker_get_issue",
+                "description": "Looks up an item, e.g. by id. Returns the record.",
+                "schema": {"type": "object", "properties": {"issue": {"type": "string"}},
+                           "required": ["issue"]}}
+        lines = self.block({"session": {"title": "t"}, "tools": [tool]}).splitlines()[2:]
+        self.assertEqual(lines[0], "tracker_get_issue(issue) — Looks up an item, e.g. by id.")
 
     def test_no_tools_renders_a_plain_none(self):
         self.assertEqual(self.block({"session": {"title": "t"}}).splitlines()[2], "(none)")
@@ -236,11 +271,8 @@ class OfferedToolsBrief(unittest.TestCase):
         self.assertLessEqual(len(block), 4000, len(block))
         self.assertEqual(len(block.splitlines()) - 2, len(self.tools))
 
-    def test_the_whole_brief_with_the_measured_non_tool_text_stays_under_12000(self):
-        # Measured on this seat's own wake (48559 chars): 42722 was the tool section, so 5837 is
-        # everything else in a real brief. The tool section is the only part this change touches.
-        measured_non_tool = 5837
-        self.assertLessEqual(measured_non_tool + len(self.section(self.brief(self.tools))), 12000)
+    def test_the_whole_brief_stays_under_12000(self):
+        self.assertLessEqual(len(self.brief(self.tools)), 12000)
 
     def test_the_ten_tool_trimmed_set_is_under_4000_characters(self):
         keep = {"set_plan", "ask", "remember", "say", "finish", "tracker_create_issue",

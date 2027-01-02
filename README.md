@@ -265,8 +265,8 @@ change the turn's task, its rules or what it may send.
 3. A **normal Hermes turn** runs with `hermes chat --oneshot --format stream-json`
    — this profile's tools, memory and model. The brief is built from
    `session.title`, `context`, `system`, the transcript, the tools (one line each,
-   name and args with `?` on the optional ones, then one sentence), the budget
-   and any steer.
+   name, args with `?` on the optional ones and nested object fields in braces, then one
+   sentence), the budget and any steer.
 4. The answer is posted as `{"step": session.steps + 1, "text": "…"}`. **No calls
    ends the session** — the normal finish here, because the turn did the work
    itself.
