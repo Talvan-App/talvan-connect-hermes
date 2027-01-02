@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.11.4 — 2026-12-30
+
+Throwaway folders and old lane caches no longer fill the Studio disk until turns die (ENG-287).
+
+- **Connect and setup tests leave nothing behind**: they no longer run the real `hermes config
+  set` against a throwaway `HERMES_HOME` (which made Hermes install its default plugins, about
+  750 MB, in a detached pass that outlived the test). The wizard's calls are recorded and
+  asserted; each test removes its temp home when it ends, pass or fail.
+- **`hermes talvan clean`** frees throwaway homes older than 30 minutes (`talvan-connect-*`,
+  `talvan-setup-*`, `talvan-tpl-probe*`) that no process holds open, and lane build caches idle
+  for 72 hours. It prints how much it freed and the free space after; `--dry-run` lists them.
+  The seat does the same sweep at start and before a turn while under 20 GB free.
+- **A full disk is never silent**: a turn that cannot write its brief, or whose git or Hermes
+  fails on ENOSPC, ends failed with a plain sentence that names `hermes talvan clean`, posted as
+  the failed step and on the run's ending. A turn that finished with an answer is kept even when
+  its error output mentions a full disk, and a stopped turn is only called a disk error when the
+  disk really is cramped.
+- The sweep and the disk code live in `talvan_linked/disk.py`; tests cover the sweep rules, the
+  `clean` output, and the seat's full-disk ending.
+
 ## 0.11.3 — 2026-12-30
 
 The seat's note check now matches Talvan's fitted rule (ENG-276), so it stops refusing the reports

@@ -48,6 +48,7 @@ from typing import Any, Optional
 
 from . import prompt as prompt_mod
 from . import release as release_mod
+from . import disk
 from . import thinking
 from . import update as update_mod
 from . import workspace as workspace_mod
@@ -1142,6 +1143,9 @@ class Seat:
                                                 pending=pending,
                                                 owner_label=self.settings.owner_label)
                 log.debug("turn brief for %s:\n%s", run, brief[:4000])
+                # Under the floor, free the leftovers first, so this turn starts instead of
+                # dying with ENOSPC (ENG-287).
+                self.sweep_disk(why="low disk", low_only=True)
                 try:
                     turn_settings = self._turn_settings(ctx)
                     if cwd:
@@ -1156,6 +1160,16 @@ class Seat:
                 except TurnError as exc:
                     if exc.partial:
                         last_partial = exc.partial
+                    if exc.kind == "disk":
+                        # The disk was full: sweep once and try the same turn again. Only
+                        # one retry on the same model, so a machine that is really out of
+                        # room ends the run with the plain message, never loops.
+                        swept = self.sweep_disk(why="disk full")
+                        if attempt == 0 and swept is not None and swept.freed_bytes > 0:
+                            log.info("run %s: disk was full; freed %s and trying the turn again",
+                                     run, swept.line())
+                            record("disk.retry", run=run, step=step_no, freed_gb=swept.freed_gb)
+                            continue
                     if exc.kind == "stalled":
                         # A thread that stops making progress is dead, not slow (ENG-128). This
                         # used to hand the run to the next model, which drove a thread that was
@@ -1172,7 +1186,8 @@ class Seat:
                         # The seat stopped this turn, Hermes would not start, or there is no next
                         # model to move to: the run ends saying why, keeping any switches or
                         # earlier attempt usage already spent on this step.
-                        raise _stop_error(exc, asked, ran_model=(exc.kind != "start")) from None
+                        raise _stop_error(exc, asked,
+                                          ran_model=(exc.kind not in ("start", "disk"))) from None
                     attempt_usage = (thinking.usage_report(exc.usage, models, asked)
                                      if exc.usage else {})
                     attempts.append(attempt_usage or thinking.unknown_usage())
@@ -1449,13 +1464,18 @@ class Seat:
         has_report = bool(report and (report.route or has_spend))
         model_err = _model_error(exc)
         record("turn.failed", run=run, failure_kind=exc.kind, error=str(exc)[:300])
-        if text or has_report:
+        # A turn killed by a full disk never ran, so there is no partial work: post the plain
+        # words as a failed step anyway, so the person reads why on the issue, not just a
+        # failed run with nothing on it (ENG-287).
+        if text or has_report or exc.kind == "disk":
             step_no = int(session.get("steps") or 0) + 1
             if text:
                 # The text is a message, so a text-only step ends the session. Say in that same
                 # step why it stopped, or the person reads half an answer as a finished one.
                 body = (f"{text}\n\n**Stopped before finishing:** {exc}. Above is the work it had "
                         "done; ask again to continue.")
+            elif exc.kind == "disk":
+                body = str(exc)
             else:
                 body = f"No model finished this turn. {exc}"
             try:
@@ -1542,6 +1562,35 @@ class Seat:
         except TalvanError as exc:
             log.warning("run %s: could not post the refusal: %s", run, exc.message)
         self.status.update_run(run, last_error=f"refused: {refusal.get('reason')}")
+
+    # -- disk --------------------------------------------------------------
+    def sweep_disk(self, *, why: str, low_only: bool = False) -> Optional[disk.Sweep]:
+        """Free what older runs left behind on this machine (ENG-287): leftover throwaway
+        Hermes homes and idle lane build caches. Never touches a live run's files.
+
+        With ``low_only`` nothing happens while the disk is above ``DISK_LOW_GB``: the seat
+        checks before a turn, not on every wake, so a healthy machine pays nothing.
+        """
+        if low_only:
+            free = disk.temp_free_gb()
+            if free is not None and free >= disk.DISK_LOW_GB:
+                return None
+            # Under the floor a sweep runs at most once every ten minutes: checking before
+            # every single turn would walk the lane caches for no reason.
+            now = time.monotonic()
+            if now - getattr(self, "_disk_swept_at", 0.0) < 600.0:
+                return None
+            self._disk_swept_at = now
+        try:
+            result = disk.sweep()
+        except Exception as exc:  # noqa: BLE001 - freeing disk is never worth failing a run for
+            log.debug("disk sweep skipped: %s", exc)
+            return None
+        if result.paths:
+            log.info("disk sweep (%s): %s", why, result.line())
+            record("disk.swept", why=why, freed_gb=result.freed_gb, paths=len(result.paths),
+                   freed=result.paths[:20])
+        return result
 
     def drive(self, run: str) -> None:
         assert self.client is not None
@@ -1712,6 +1761,16 @@ class Seat:
                         ws = None
                         extra_env = None
                         lane_cwd = None
+                        if disk.looks_full(str(exc)) or disk.cramped():
+                            # A full disk breaks the lane's git writes before the turn even
+                            # starts. Tell the person in plain words instead of running the
+                            # turn without its lane (ENG-287).
+                            err = TurnError(disk.disk_error_text(), kind="disk")
+                            log.error("run %s: %s", run, err)
+                            ended_early = self._fail_turn(run, err, session, ctx=ctx)
+                            lost_error = err
+                            session_state = "failed"
+                            return
             if self.settings.thread_continue and session.get("id"):
                 continue_name = f"talvan-{session['id']}"
             while not self.stop_event.is_set() and not hb.cancel_event.is_set():
@@ -2084,6 +2143,10 @@ class Seat:
         if how == "a terminal":
             log.warning("this seat was started by hand, so nothing starts it again when it "
                         "exits. `hermes talvan install-boot` makes launchd keep it running.")
+
+        # Disk: a week of connect/setup runs and lane builds fills the machine until turns
+        # die with no reason shown (ENG-287). Free what an older run left, and say how much.
+        self.sweep_disk(why="start")
 
         if once:
             return self._run_once()

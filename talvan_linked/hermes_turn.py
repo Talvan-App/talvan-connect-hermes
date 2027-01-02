@@ -24,6 +24,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from . import disk
 from . import thinking
 from .config import Settings
 
@@ -242,13 +243,31 @@ def _run_once(prompt: str, settings: Settings, source: str,
 
     # A file, not stdin: the gateway client reads stdin for its own purposes and a
     # closed pipe can leave it waiting after the answer has already arrived.
-    fd, brief_path = tempfile.mkstemp(prefix="talvan-brief-", suffix=".md")
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(prompt)
-    # The ledger this turn's model and cost are read from. Hermes overwrites it when the run
-    # settles, and a turn that never settles leaves it empty, which reports nothing.
-    usage_fd, usage_path = tempfile.mkstemp(prefix="talvan-usage-", suffix=".json")
-    os.close(usage_fd)
+    # The disk can be full here (ENG-287): say so in plain words and name the command that
+    # fixes it, instead of letting an unhandled OSError kill the turn with no reason shown.
+    def disk_error() -> TurnError:
+        return TurnError(disk.disk_error_text(), kind="disk")
+
+    made: list[str] = []
+    try:
+        fd, brief_path = tempfile.mkstemp(prefix="talvan-brief-", suffix=".md")
+        made.append(brief_path)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(prompt)
+        # The ledger this turn's model and cost are read from. Hermes overwrites it when the run
+        # settles, and a turn that never settles leaves it empty, which reports nothing.
+        usage_fd, usage_path = tempfile.mkstemp(prefix="talvan-usage-", suffix=".json")
+        made.append(usage_path)
+        os.close(usage_fd)
+    except OSError as exc:
+        for path in made:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if disk.looks_full(exc):
+            raise disk_error() from None
+        raise
     argv = hermes_argv(settings, query_file=brief_path, source=source, model=model,
                        provider=provider, usage_file=usage_path, continue_name=continue_name)
 
@@ -277,6 +296,8 @@ def _run_once(prompt: str, settings: Settings, source: str,
                 os.unlink(path)
             except OSError:
                 pass
+        if disk.looks_full(exc):
+            raise disk_error() from None
         raise TurnError(f"could not start the Hermes turn ({argv[0]}): {exc}", kind="start") from None
 
     stderr_lines: list[str] = []
@@ -438,17 +459,29 @@ def _run_once(prompt: str, settings: Settings, source: str,
 
     stderr = "\n".join(stderr_lines[-40:])
     if stopped:
+        # A stop is a slow model or a cancellation, not a disk failure: Hermes' error output
+        # may mention a full disk (a file it read, a warning it logged) on a machine with room
+        # to spare. Call it a disk problem only when the disk really is cramped.
+        if stop_kind != "cancelled" and disk.cramped() and disk.looks_full(stderr):
+            raise disk_error() from None
         partial = str((result or {}).get("text") or "".join(text_parts) or "").strip()
         raise TurnError(stopped, stderr=stderr, code=proc.returncode, partial=partial,
                         kind=stop_kind or "stopped", minutes=stop_minutes, usage=ledger,
                         session_id=turn_session)
     if result is None:
+        if disk.looks_full(stderr):
+            raise disk_error() from None
         raise TurnError("the Hermes turn ended without a final message", stderr=stderr,
                         code=proc.returncode, partial="".join(text_parts).strip(),
                         kind="no_result", usage=ledger, session_id=turn_session)
     text = str(result.get("text") or "".join(text_parts) or "").strip()
     raw_error = str(result.get("error") or "").strip()
-    exit_code = int(result.get("exit_code") or proc.returncode or 0)
+    reported_exit = result.get("exit_code")
+    exit_code = int(reported_exit) if reported_exit is not None else int(proc.returncode or 0)
+    # Only a turn that failed can have failed on the disk: an answer that arrived with exit 0
+    # and no error is kept, whatever its stderr happens to mention.
+    if (raw_error or exit_code != 0) and (disk.looks_full(stderr) or disk.looks_full(raw_error)):
+        raise disk_error() from None
     if raw_error:
         partial = text if (calls > 0 and not thinking.provider_error(text, calls=calls)) else ""
         raise TurnError(f"the Hermes turn failed: {raw_error}", stderr=stderr,
