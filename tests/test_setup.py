@@ -22,6 +22,7 @@ from talvan_linked import cli  # noqa: E402
 class Setup(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="talvan-setup-")
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
         self.saved = {key: os.environ.get(key) for key in
                       ("HERMES_HOME", "HERMES_PROFILE", "TALVAN_RUNTIME_TOKEN")}
         os.environ["HERMES_HOME"] = self.home
@@ -32,9 +33,10 @@ class Setup(unittest.TestCase):
         self.stdin = sys.stdin
         self.written = {}
         self.saved_setter = cli._set_setting
-        if not shutil.which("hermes"):
-            # CI has no Hermes CLI. Keep the wizard's decisions under test without one.
-            cli._set_setting = lambda key, value: self.written.__setitem__(key, value)
+        # The real `hermes config set` run against a fresh HERMES_HOME makes Hermes install
+        # its default plugins (hundreds of MB) into the throwaway home in a detached pass
+        # that outlives the test (ENG-287). Record the wizard's calls instead.
+        cli._set_setting = lambda key, value: self.written.__setitem__(key, value)
 
     def tearDown(self):
         cli._set_setting = self.saved_setter
@@ -45,7 +47,6 @@ class Setup(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
-        shutil.rmtree(self.home, ignore_errors=True)
 
     def run_setup(self, **overrides):
         args = SimpleNamespace(token_stdin=True, yes=True, owner_id="usr_owner",
@@ -65,16 +66,8 @@ class Setup(unittest.TestCase):
         self.assertIn("the token works", out)
         self.assertIn("Done.", out)
         self.assertIn("approve each ask first; replies held for you", out)
-
-        config = Path(self.home, "config.yaml")
-        if self.written:
-            self.assertEqual(self.written, {"personal_agent": "true", "release_mode": "draft",
-                                            "owner_id": "usr_owner", "api_base": self.base})
-        else:
-            text = config.read_text()
-            self.assertIn("owner_id: usr_owner", text)
-            self.assertIn("personal_agent: true", text)
-            self.assertIn("release_mode: draft", text)
+        self.assertEqual(self.written, {"personal_agent": "true", "release_mode": "draft",
+                                        "owner_id": "usr_owner", "api_base": self.base})
 
         env = Path(self.home, ".env")
         self.assertIn(f"TALVAN_RUNTIME_TOKEN={self.mock.token}", env.read_text())
@@ -91,6 +84,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("refused", err.getvalue().lower(), err.getvalue())
         self.assertFalse(Path(self.home, ".env").exists(), "no bad token on disk")
+        self.assertEqual(self.written, {})
 
 
 if __name__ == "__main__":

@@ -371,6 +371,8 @@ class MockTalvan:
             payload["models"] = context["models"]
         if context.get("routes") is not None:
             payload["routes"] = context["routes"]
+        if context.get("github") is not None:
+            payload["github"] = context["github"]
         return payload
 
     def apply_step(self, run_id: str, body: dict) -> tuple[int, dict]:

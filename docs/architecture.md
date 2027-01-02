@@ -51,6 +51,7 @@ itself off as the seat's own words.
 | `supervisor.py` | `Status`, `Heartbeat`, `Seat`, the slot pool | the only place that decides what runs and when |
 | `hermes_turn.py` | spawn `hermes --usage-file … chat`, parse its stream and ledger | the turn is a subprocess with timers, not a library call; its failure modes are its own |
 | `workspace.py` | the coding seat's lane pool, branch cut and GitHub token env | git and the filesystem are the only state outside Talvan; one module owns them |
+| `disk.py` | free old throwaway homes and idle lane caches; the full-disk message | housekeeping outside Talvan; the seat sweeps at start and before a turn, and `hermes talvan clean` does it by hand (ENG-287) |
 | `thinking.py` | model order from `models`/`routes`, failure classification, step `usage`/`route` reports | pure translation between Talvan's agent-page order, Hermes' usage ledger and what a step reports |
 | `prompt.py` | build the brief, parse the answer | the prompt is the product surface the model sees; tests pin its phrases |
 | `notes.py` | check calls before posting: Talvan's note shape (port of `tracker/words.rs`) and the one-line why | a refusal costs a step and a turn; asking before posting costs neither the step nor the record |
@@ -59,7 +60,7 @@ itself off as the seat's own words.
 | `boot.py` | launchd job | macOS-only packaging, must not leak into the loop |
 | `update.py` | the fingerprint of the plugin tree, and the watcher that reports a change once no run is in flight | an update is somebody else's job; when the seat starts running it is this file's (ENG-105) |
 | `guide.py` | the status panel and the words setup uses | the human screen is pinned by tests, separate from argv parsing |
-| `cli.py` / `tool.py` | `hermes talvan …`, `/talvan`, `talvan_status` | operator surface; read-only except `setup`, `start`, `stop`, `restart`, `run`, `token`, `ask` |
+| `cli.py` / `tool.py` | `hermes talvan …`, `/talvan`, `talvan_status` | operator surface; read-only except `setup`, `start`, `stop`, `restart`, `run`, `token`, `ask`, `clean` |
 
 ## State on disk
 
