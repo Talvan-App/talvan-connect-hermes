@@ -19,8 +19,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from . import notes
-
 MAX_CALLS = 12
 WHY_MAX = 200
 TEXT_MAX = 4000
@@ -44,13 +42,83 @@ class Answer:
     had_block: bool = False
 
 
+# One line per offered tool (ENG-327): `name(arg, arg?) — one short sentence`. The JSON schemas
+# were 71,098 characters of a 76,709-character brief; the args and a sentence are enough to pick
+# a tool, and Talvan's refusal names a bad field or value when the call is made.
+TOOL_SENTENCE_CHARS = 80
+# How many levels of nested field names a tool line shows (an object's fields, and one deeper).
+TOOL_NEST_DEPTH = 2
+
+_ABBREVIATIONS = {"e.g.", "i.e.", "etc.", "vs.", "cf.", "approx.", "no.", "incl.", "ex.", "fig."}
+
+
+def _sentence_end(text: str) -> Optional[int]:
+    """Where the first sentence ends: an `.`, `!` or `?` before a space or the end, skipping
+    abbreviations such as `e.g.` so a description is not cut mid-thought."""
+    for match in re.finditer(r"[.!?](?=\s|$)", text):
+        word = re.search(r"[A-Za-z][A-Za-z.]*\.$", text[:match.end()])
+        if word and word.group(0).lower() in _ABBREVIATIONS:
+            continue
+        return match.end()
+    return None
+
+
+def _short_sentence(text: Any) -> str:
+    """The description's first sentence on one line, cut at a word to TOOL_SENTENCE_CHARS."""
+    flat = " ".join(str(text or "").split())
+    if not flat:
+        return ""
+    end = _sentence_end(flat)
+    if end:
+        flat = flat[:end]
+    if len(flat) <= TOOL_SENTENCE_CHARS:
+        return flat
+    cut = flat[:TOOL_SENTENCE_CHARS - 1]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(",;:—- ") + "…"
+
+
+def _nested_names(prop: dict, depth: int) -> str:
+    """Nested field names of an object (`{a, b?}`) or an array of objects (`[{a, b?}]`)."""
+    items = prop.get("items") if isinstance(prop.get("items"), dict) else None
+    if items and isinstance(items.get("properties"), dict):
+        inner, opening, closing = items, "[{", "}]"
+    elif isinstance(prop.get("properties"), dict):
+        inner, opening, closing = prop, "{", "}"
+    else:
+        return ""
+    fields = _arg_names(inner, depth + 1)
+    return f"{opening}{fields}{closing}" if fields else ""
+
+
+def _arg_names(schema: dict, depth: int = 0) -> str:
+    """The schema's argument names in order, `?` on each optional one. Nested object fields
+    show too (`issues[{issue, title?}]`) so a nested argument is not guessed blind."""
+    raw_props = schema.get("properties")
+    props: dict = raw_props if isinstance(raw_props, dict) else {}
+    raw_required = schema.get("required")
+    required: list = raw_required if isinstance(raw_required, list) else []
+    parts: list[str] = []
+    for name, prop in props.items():
+        mark = "" if name in required else "?"
+        nested = _nested_names(prop, depth) if isinstance(prop, dict) and depth < TOOL_NEST_DEPTH else ""
+        parts.append(f"{name}{mark}{nested}")
+    return ", ".join(parts)
+
+
+def _tool_line(tool: dict) -> str:
+    """One tool on one line: its name, its argument names (`?` when optional) and one sentence."""
+    raw_schema = tool.get("schema")
+    schema: dict = raw_schema if isinstance(raw_schema, dict) else {}
+    head = f"{tool.get('name')}({_arg_names(schema)})"
+    sentence = _short_sentence(tool.get("description"))
+    return f"{head} — {sentence}" if sentence else head
+
+
 def _tools(ctx: dict) -> str:
-    tools = ctx.get("tools") or []
-    slim = [
-        {"name": t.get("name"), "description": t.get("description"), "input": t.get("schema")}
-        for t in tools if isinstance(t, dict)
-    ]
-    return json.dumps(slim, indent=2, ensure_ascii=False) if slim else "[]"
+    tools = [t for t in (ctx.get("tools") or []) if isinstance(t, dict)]
+    return "\n".join(_tool_line(t) for t in tools) if tools else "(none)"
 
 
 def _budget(ctx: dict) -> str:
@@ -233,11 +301,11 @@ def build_prompt(ctx: dict, steers: Optional[list] = None, nudge: str = "",
         "## How to answer\n"
         "1. Do the work with your own tools first. Read what you need; check your claims.\n"
         "2. Write the answer the person should see. Honest: never claim a change "
-        "you only proposed. When a call puts words on an issue, the note is three parts: "
-        "one line on what changed or where it stopped, a short body on what it means and "
-        "what the person must do, and the branch names, commits, check names and paths in "
-        "`details`. " + notes.RULE + " If Talvan refuses it, the refusal names the counts (or "
-        "says it is empty): fix it and ask once more.\n"
+        "you only proposed. When a call puts words on an issue, write its note in three parts: one "
+        "line on what changed or where it stopped, a short body on what it means and what the "
+        "person must do, and the rest — branch names, commits, check names and paths — in "
+        "`details`. If Talvan refuses it, the refusal names the counts and the shape: fix it and "
+        "ask once more.\n"
         "3. If — and only if — the work needs Talvan to do something (write a record, comment on "
         "an issue, send a reply, read a record you cannot reach), end your message with exactly "
         "one fenced block:\n\n"
