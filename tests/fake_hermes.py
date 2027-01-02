@@ -42,11 +42,6 @@ usage_file = arg("--usage-file")
 asked_model = arg("-m")
 asked_provider = arg("--provider")
 
-models_log = os.environ.get("TALVAN_FAKE_MODELS")
-if models_log:
-    with open(models_log, "a", encoding="utf-8") as fh:
-        fh.write(f"{asked_model}\n")
-
 
 def emit(obj):
     print(json.dumps(obj), flush=True)
@@ -83,6 +78,47 @@ if log:
         fh.write(f"===SOURCE {named_source}===\n" + prompt + "\n\n===TURN===\n\n")
 
 script_path = os.environ.get("TALVAN_FAKE_ANSWERS")
+# A gateway that is restarting refuses a turn before any session starts. TALVAN_FAKE_GATEWAY_BUSY
+# makes the first N turns fail that way (a result carrying the gateway's error, no ledger), so a
+# test can prove the seat waits and retries instead of spending a model attempt or a review round
+# (ENG-294). The count lives beside the answers file so it survives one process per turn, and the
+# read-and-increment is locked so concurrent turns cannot both read the same count.
+gateway_busy = int(os.environ.get("TALVAN_FAKE_GATEWAY_BUSY") or 0)
+refuse_gateway = False
+if gateway_busy:
+    gateway_path = (script_path or "/tmp/tv-fake") + ".gateway"
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - POSIX only in CI
+        fcntl = None
+    with open(gateway_path, "a+", encoding="utf-8") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.seek(0)
+            try:
+                already = int(fh.read().strip() or 0)
+            except ValueError:
+                already = 0
+            refuse_gateway = already < gateway_busy
+            if refuse_gateway:
+                fh.seek(0)
+                fh.truncate()
+                fh.write(str(already + 1))
+                fh.flush()
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+if refuse_gateway:
+    why = os.environ.get("TALVAN_FAKE_GATEWAY_ERROR") or "Gateway draining: update_paused"
+    emit({"type": "result", "session_id": "", "exit_code": 1, "text": "", "error": why})
+    raise SystemExit(0)
+
+# Logged only once the gateway actually served this turn: a refused turn never reached a model.
+models_log = os.environ.get("TALVAN_FAKE_MODELS")
+if models_log:
+    with open(models_log, "a", encoding="utf-8") as fh:
+        fh.write(f"{asked_model}\n")
 answers = ["Done."]
 if script_path and os.path.exists(script_path):
     with open(script_path, encoding="utf-8") as fh:

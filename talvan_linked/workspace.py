@@ -9,9 +9,16 @@ seat's branch prefix. This module turns that into something a Hermes turn can ac
 - **A branch.** A new branch off the default branch (``<branch_prefix><issue>-<run tail>``), or
   the branch a resumed wake already owns (``wake.workspace.branch``). The working tree is reset
   only for a new branch, never for a resumed one.
+- **A rescue.** A resumed lane that holds commits only on this machine gets them pushed to
+  ``wip/<branch>-rescue-<UTC date>-<run tail>`` before the branch is reset to the remote
+  (ENG-117). Every rescue gets its own name and never overwrites one origin already holds, so
+  a second rescue of the same branch on the same day survives too. When the push fails the lane
+  is left untouched and :class:`RescueError` stops the run.
 - **The token.** Passed to the turn as ``TALVAN_GITHUB_TOKEN`` / ``GH_TOKEN`` / ``GITHUB_TOKEN``
   and through a small askpass script, so plain ``git push`` and ``gh pr create`` work without the
-  token ever appearing in the prompt, in a command line, or in the transcript.
+  token ever appearing in the prompt, in a command line, or in the transcript. Hermes loads the
+  profile's ``.env`` over that environment, so a GitHub token line there would replace the run's
+  own; such a run is refused before it starts (ENG-228, ``guard_run_token``).
 
 Nothing here posts to Talvan; the supervisor sends the returned workspace on heartbeats and end.
 """
@@ -38,6 +45,28 @@ class WorkspaceError(RuntimeError):
         super().__init__(message)
         self.blocker = blocker
         self.stderr = stderr
+
+
+class RescueError(WorkspaceError):
+    """A resumed lane holds local commits that could not be saved to a rescue branch.
+
+    Nothing was touched: the lane still holds its commits, so the run stops here and the
+    issue is told why (ENG-117).
+    """
+
+    def __init__(self, message: str, *, commits: int = 0, branch: str = "", target: str = ""):
+        super().__init__(message)
+        self.commits = commits
+        self.branch = branch
+        self.target = target
+
+
+class TokenShadowed(WorkspaceError):
+    """The profile's ``.env`` sets a GitHub token, which Hermes loads over the run's own (ENG-228).
+
+    A ``WorkspaceError`` the caller must not run on from: the turn must not start, or its pull
+    requests would be opened as the person. The supervisor ends the run with this message.
+    """
 
 
 @dataclass
@@ -127,6 +156,138 @@ def branch_name(prefix: str, run: str, task: str = "", title: str = "") -> str:
     return f"{pre}{name}"
 
 
+def utc_date(when: Optional[float] = None) -> str:
+    """The UTC date written into a rescue branch name: ``2026-12-28``."""
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() if when is None else when))
+
+
+def rescue_branch(branch: str, when: Optional[float] = None, run: str = "",
+                  attempt: int = 0) -> str:
+    """Where a resumed lane's local-only commits are saved before it is reset (ENG-117).
+
+    ``wip/<branch>-rescue-<UTC date>-<run tail>``: the tail of the run doing the rescue, so two
+    rescues of one branch on one day never meet on one name (the second push would be refused
+    as non-fast-forward, and every retry would fail the same way until the date rolled over).
+    ``attempt`` > 0 adds ``-2``, ``-3``... when even that name is already taken on origin.
+    """
+    tail = re.sub(r"[^a-z0-9]+", "", str(run or "").lower())[-8:]
+    name = f"wip/{branch}-rescue-{utc_date(when)}"
+    if tail:
+        name += f"-{tail}"
+    if attempt > 0:
+        name += f"-{attempt + 1}"
+    return name
+
+
+def issue_identifier(task: str = "", title: str = "") -> str:
+    """The issue key as Tracker writes it: ``ENG-117``, or empty."""
+    for text in (task, title):
+        m = _ISSUE_RE.search(text or "")
+        if m:
+            return m.group(0)
+    return ""
+
+
+def rescue_note(rescue: dict, issue: str = "", branch: str = "") -> Optional[dict]:
+    """The one-line note on the issue after a resume had to save local commits (ENG-117).
+
+    A tracker comment call for the run's step. The prose is one plain sentence pair with no
+    identifiers; branch names and the rest belong in ``details`` (Talvan's own note rule).
+    Returns None when the session names no issue.
+    """
+    if not issue:
+        return None
+    n = int(rescue.get("commits") or 0)
+    saved = str(rescue.get("branch") or "")
+    if rescue.get("failed"):
+        summary = ("Could not resume the saved work: the local commits could not be saved to a "
+                   "rescue branch. The worktree was left as it is and nothing has run.")
+        details = "\n".join(filter(None, [
+            f"branch: {branch}",
+            f"local commits not on origin: {n}",
+            f"rescue branch tried: {saved}",
+            f"push error: {str(rescue.get('error') or '')[:300]}",
+            "The worktree is untouched; the run stopped here.",
+        ]))
+        why = "Say on the issue that local commits could not be saved and the run stopped"
+    else:
+        if n == 1:
+            summary = ("Could not resume the saved work: 1 local commit was not on the remote "
+                       "branch. It was saved to a rescue branch, and this run starts again from "
+                       "the branch.")
+        else:
+            summary = (f"Could not resume the saved work: {n} local commits were not on the "
+                       "remote branch. They were saved to a rescue branch, and this run starts "
+                       "again from the branch.")
+        details = "\n".join(filter(None, [
+            f"branch: {branch}",
+            f"local commits not on origin: {n}",
+            f"saved to: {saved} (git push origin HEAD:refs/heads/{saved})",
+            f"the lane was reset to origin/{branch} and the run carried on",
+        ]))
+        why = ("Say on the issue that local commits were saved to a rescue branch and "
+               "the run carried on")
+    return {"name": "tracker_comment_issue",
+            "input": {"issue": issue, "summary": summary, "details": details},
+            "why": why[:200]}
+
+
+def _local_only_commits(lane: Path, branch: str, env: dict) -> int:
+    """Commits on the lane's HEAD that origin does not have for this branch."""
+    remote_ref = f"origin/{branch}"
+    try:
+        _git(lane, ["rev-parse", "--verify", "--quiet", remote_ref], env)
+    except WorkspaceError:
+        # The branch was never pushed: whatever no remote holds is local-only.
+        return int(_git(lane, ["rev-list", "--count", "HEAD", "--not", "--remotes"], env) or "0")
+    return int(_git(lane, ["rev-list", "--count", f"{remote_ref}..HEAD"], env) or "0")
+
+
+def _remote_head(lane: Path, ref: str, env: dict) -> str:
+    """The commit origin holds for ``ref``, or empty when it has no such ref or cannot be asked."""
+    try:
+        out = _git(lane, ["ls-remote", "--heads", "origin", f"refs/heads/{ref}"], env)
+    except WorkspaceError:
+        return ""
+    parts = out.split()
+    return parts[0] if parts else ""
+
+
+def _save_rescued(lane: Path, branch: str, env: dict, when: Optional[float] = None,
+                  run: str = "", attempts: int = 4) -> Optional[dict]:
+    """Push local-only commits to a rescue branch before a resumed lane is reset (ENG-117).
+
+    Returns ``{"commits": n, "branch": "wip/<branch>-rescue-<date>-<run tail>"}``, or None when
+    there is nothing local. A name origin already holds is left to the rescue that took it and
+    the next name is tried (up to ``attempts``), so no rescue ever overwrites an earlier one. A
+    push refused for any other reason raises :class:`RescueError` and leaves the lane as it is.
+    """
+    count = _local_only_commits(lane, branch, env)
+    if count <= 0:
+        return None
+    head = _git(lane, ["rev-parse", "HEAD"], env)
+    tries = max(1, int(attempts))
+    for attempt in range(tries):
+        target = rescue_branch(branch, when, run, attempt)
+        held = _remote_head(lane, target, env)
+        if held:
+            if held == head:
+                return {"commits": count, "branch": target}  # an earlier try already saved this
+            continue  # another rescue owns this name; it keeps its commits
+        try:
+            _git(lane, ["push", "origin", f"HEAD:refs/heads/{target}"], env)
+        except WorkspaceError as exc:
+            if _remote_head(lane, target, env):
+                continue  # taken between the check and the push: on to the next name
+            raise RescueError(f"could not save {count} local commit(s) to {target}: {exc}",
+                              commits=count, branch=branch, target=target) from exc
+        return {"commits": count, "branch": target}
+    raise RescueError(
+        f"could not save {count} local commit(s): every rescue name for {branch} was already "
+        f"taken on origin (tried {tries})",
+        commits=count, branch=branch, target=rescue_branch(branch, when, run))
+
+
 def _askpass(lanes_dir: Path) -> Path:
     """The helper git calls for the token; it reads it from the turn's environment."""
     path = lanes_dir / ".talvan-askpass.sh"
@@ -212,7 +373,63 @@ def blocked_path(stderr: str, lane: str) -> str:
     return ""
 
 
-def _git(lane: Path, args: list[str], env: dict, timeout: int =180) -> str:
+_GITHUB_TOKEN_LINE = re.compile(r"^\s*(?:export\s+)?(GH_TOKEN|GITHUB_TOKEN|TALVAN_GITHUB_TOKEN)\s*=")
+
+
+def profile_env_file(env: Optional[dict] = None) -> Path:
+    """The one ``.env`` the Hermes turn loads: the one in its ``HERMES_HOME``.
+
+    Profiles are islands, so a named profile never reads the real home's ``.env``; checking more
+    files than Hermes loads would refuse a run over a token that was never going to be used.
+    """
+    env = os.environ if env is None else env
+    return Path(env.get("HERMES_HOME") or os.path.expanduser("~/.hermes")) / ".env"
+
+
+def shadowed_github_token(env_file: Path) -> Optional[tuple[str, int]]:
+    """The GitHub token assignment in ``env_file`` as ``(name, line)``, or None.
+
+    Hermes writes every key in the profile's ``.env`` over the environment it started with
+    (``hermes_cli.config.reload_env``: a deliberate ``.env`` edit beats a value inherited from the
+    parent shell), and its launch-only exceptions are a fixed list without GitHub tokens. So such
+    a line replaces the run's installation token inside the turn: ``gh pr create`` opens the pull
+    request as the person, and under a last-pusher approval rule they can never approve it
+    themselves (ENG-228). An empty value counts: it still replaces the run's token, with nothing.
+    A commented-out line is not an assignment. ``TALVAN_GITHUB_TOKEN`` counts too: the askpass
+    script reads it for git pushes.
+    """
+    try:
+        lines = env_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return None
+    for number, line in enumerate(lines, 1):
+        match = _GITHUB_TOKEN_LINE.match(line)
+        if match:
+            return match.group(1), number
+    return None
+
+
+def guard_run_token(github: dict) -> None:
+    """Refuse a run whose token the profile's ``.env`` would replace, naming the line to delete.
+
+    Only a run that has a token can be shadowed. Without one, a ``GH_TOKEN`` line in the ``.env``
+    is the machine's own credential, which the no-token fallback path relies on.
+    """
+    if not str((github or {}).get("token") or "").strip():
+        return
+    env_file = profile_env_file()
+    shadow = shadowed_github_token(env_file)
+    if shadow is None:
+        return
+    name, number = shadow
+    raise TokenShadowed(
+        f"This seat's profile .env sets {name} ({env_file}:{number}). Hermes loads that file over "
+        "the run's own GitHub token, so the pull request would be opened under your account, and "
+        f"you could never approve it. Delete or comment out that {name} line, then ask again."
+    )
+
+
+def _git(lane: Path, args: list[str], env: dict, timeout: int = 180) -> str:
     proc = subprocess.run(["git", "-C", str(lane), *args], capture_output=True, text=True,
                           env=env, timeout=timeout)
     if proc.returncode != 0:
@@ -258,6 +475,7 @@ def prepare(lane_path: Path, github: dict, *, resume: bool = False,
     prefix = str(github.get("branch_prefix") or "")
     prev_branch = str((prev_workspace or {}).get("branch") or "").strip()
     branch = ""
+    rescue: Optional[dict] = None
     if resume and prev_branch:
         # The wake owns this branch: keep its commits and any uncommitted work in the lane.
         try:
@@ -265,8 +483,20 @@ def prepare(lane_path: Path, github: dict, *, resume: bool = False,
                 _git(lane_path, ["fetch", "origin", prev_branch, "--quiet"], env)
             except WorkspaceError:
                 pass
+            try:
+                _git(lane_path, ["rev-parse", "--verify", "--quiet", f"origin/{prev_branch}"], env)
+                remote = True
+            except WorkspaceError:
+                remote = False
+            # Local-only commits are pushed to a rescue branch before the reset below drops
+            # them; a refused push stops the run with the lane left exactly as it is (ENG-117).
+            # The rescue is named for this run, so a second rescue of the branch keeps the first.
+            saved = _save_rescued(lane_path, prev_branch, env, run=run) if remote else None
             _git(lane_path, ["checkout", "-B", prev_branch, f"origin/{prev_branch}"], env)
             branch = prev_branch
+            rescue = saved
+        except RescueError:
+            raise
         except WorkspaceError:
             try:
                 _git(lane_path, ["checkout", "-B", prev_branch], env)
@@ -281,7 +511,10 @@ def prepare(lane_path: Path, github: dict, *, resume: bool = False,
         _git(lane_path, ["clean", "-fdq"], env)
         _git(lane_path, ["checkout", "-B", branch, default], env)
     host = str(getattr(settings, "workspace_host", "") or "").strip() or socket.gethostname()
-    return {"host": host, "branch": branch, "worktree": str(lane_path)}
+    ws = {"host": host, "branch": branch, "worktree": str(lane_path)}
+    if rescue:
+        ws["rescue"] = rescue
+    return ws
 
 
 def turn_env(github: dict, ws: dict, lane_path: Path) -> dict:

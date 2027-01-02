@@ -371,6 +371,8 @@ class MockTalvan:
             payload["models"] = context["models"]
         if context.get("routes") is not None:
             payload["routes"] = context["routes"]
+        if context.get("github") is not None:
+            payload["github"] = context["github"]
         return payload
 
     def apply_step(self, run_id: str, body: dict) -> tuple[int, dict]:
@@ -389,7 +391,7 @@ class MockTalvan:
         results = []
         for call in calls:
             name = call.get("name")
-            if name == "finish":
+            if name in ("finish", "tracker_review_verdict"):
                 session["state"] = "done"
             results.append({"call_id": call.get("id"), "name": name, "ok": True,
                             "output": {"call": name, "echo": call.get("input")}})
