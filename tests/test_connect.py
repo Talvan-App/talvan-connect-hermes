@@ -22,6 +22,7 @@ from talvan_linked import cli  # noqa: E402
 class Connect(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="talvan-connect-")
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
         self.saved = {key: os.environ.get(key) for key in
                       ("HERMES_HOME", "HERMES_PROFILE", "TALVAN_RUNTIME_TOKEN")}
         os.environ["HERMES_HOME"] = self.home
@@ -31,8 +32,10 @@ class Connect(unittest.TestCase):
         self.base = self.mock.start()
         self.written = {}
         self.saved_setter = cli._set_setting
-        if not shutil.which("hermes"):
-            cli._set_setting = lambda key, value: self.written.__setitem__(key, value)
+        # The real `hermes config set` run against a fresh HERMES_HOME makes Hermes install
+        # its default plugins (hundreds of MB) into the throwaway home in a detached pass
+        # that outlives the test (ENG-287). Record the wizard's calls instead.
+        cli._set_setting = lambda key, value: self.written.__setitem__(key, value)
 
     def tearDown(self):
         cli._set_setting = self.saved_setter
@@ -42,7 +45,6 @@ class Connect(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
-        shutil.rmtree(self.home, ignore_errors=True)
 
     def run_connect(self, code):
         args = SimpleNamespace(command="connect", code=code, api_base=self.base,
@@ -66,10 +68,8 @@ class Connect(unittest.TestCase):
         self.assertEqual(len(pair), 1)
         self.assertEqual(pair[0][2], {"code": "PAIR-CODE"})
         self.assertNotIn(self.mock.token, out, "the token is never printed")
-        if self.written:
-            self.assertEqual(self.written.get("owner_id"), "usr_owner")
-            self.assertEqual(self.written.get("personal_agent"), "true")
-            self.assertEqual(self.written.get("release_mode"), "refuse")
+        self.assertEqual(self.written, {"personal_agent": "true", "release_mode": "refuse",
+                                        "owner_id": "usr_owner", "api_base": self.base})
 
     def test_a_used_or_expired_code_names_the_next_move(self):
         rc, out, err = self.run_connect("WRONG-CODE")

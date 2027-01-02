@@ -25,15 +25,6 @@ MIN_REPEAT_WORDS = 5
 MAX_SUMMARY = 4_000
 MAX_DETAILS = 20_000
 
-# The one rule a brief states up front, in the words Talvan's refusal uses.
-RULE = (f"A note on an issue (an issue's summary, a comment, an edit, the finish summary) is three "
-        f"parts: one line, a short body, then the rest in `details`. Talvan counts it: an empty "
-        f"note, more than {MAX_SENTENCE} words a sentence, more than {MAX_PARAGRAPH} words a "
-        f"paragraph, a sentence of {MIN_REPEAT_WORDS} words or more written over {MAX_REPEATS} "
-        f"times, or a summary over {MAX_SUMMARY} characters is refused with its counts. "
-        f"Identifiers in the prose are fine. Branch names, commits, checks and paths go in "
-        f"`details`.")
-
 
 def _alnum(c: str) -> bool:
     return c.isalnum()

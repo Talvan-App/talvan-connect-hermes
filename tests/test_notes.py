@@ -133,11 +133,13 @@ class Preflight(unittest.TestCase):
 
 
 class TheBrief(unittest.TestCase):
-    def test_the_brief_states_the_numbers_before_the_first_try(self):
+    def test_the_brief_states_the_shape_and_not_the_counts(self):
+        # ENG-327: the note's shape is in the brief; the counts are Talvan's to refuse with.
         brief = prompt.build_prompt({"session": {"title": "t"}})
-        for words in ("60 words a sentence", "300 words a paragraph", "4000 characters",
-                      "5 words or more written over 3 times", "empty note"):
-            self.assertIn(words, brief)
+        self.assertIn("write its note in three parts", brief)
+        for counted in ("60 words a sentence", "300 words a paragraph", "4000 characters",
+                        "5 words or more written over 3 times", "empty note"):
+            self.assertNotIn(counted, brief)
 
     def test_the_task_is_the_whole_ask_not_the_80_character_title(self):
         ask = "File four issues. " + "Each one needs a done line. " * 300

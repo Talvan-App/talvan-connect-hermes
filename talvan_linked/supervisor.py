@@ -48,11 +48,12 @@ from typing import Any, Optional
 
 from . import prompt as prompt_mod
 from . import release as release_mod
+from . import disk
 from . import thinking
 from . import update as update_mod
 from . import workspace as workspace_mod
 from .config import PLUGIN_ID, Settings, load_settings
-from .hermes_turn import DEFAULT_TIMEOUT, TurnError, rename_session, run_turn
+from .hermes_turn import (DEFAULT_TIMEOUT, TurnError, TurnResult, rename_session, run_turn)
 from . import notes
 from .protocol import Client, Paused, Refused, RunClosed, TalvanError, Transient
 from . import secrets
@@ -77,6 +78,13 @@ UNREADABLE_BLOCK_TEXT = (
 # this reserve, join gets what is left after, so the whole stop stays under launchd's 30 s
 # ExitTimeOut (ENG-105).
 STOP_JOIN_SECONDS = 5.0
+
+# How long the seat waits between tries while the Hermes gateway is restarting (ENG-294). The
+# gateway drains a pending update for up to 30 minutes; a short first wait catches a quick
+# restart and the backoff keeps a long drain from spawning a child every few seconds.
+GATEWAY_RETRY_SECONDS = 5.0
+GATEWAY_RETRY_MAX = 30.0
+GATEWAY_WAIT_POLL = 0.25
 
 
 @dataclass
@@ -551,8 +559,9 @@ class Status:
             self.data["consecutive_errors"] = 0
             active = [r for r in self.data.get("active", []) if r.get("run") != run]
             active.append({"run": run, "session": session, "task": task, "agent": agent,
-                           "state": "working", "thread": None, "started_at": now_iso(),
-                           "last_step_at": None, "last_heartbeat_at": None, "progress": None})
+                           "state": "working", "waiting": None, "thread": None,
+                           "started_at": now_iso(), "last_step_at": None,
+                           "last_heartbeat_at": None, "progress": None})
             self.data["active"] = active
             self.data.update(run=run, session=session, task=task, agent=agent,
                              state="working", last_wake_at=now_iso())
@@ -591,6 +600,27 @@ class Status:
             self._settle_state()
             self._touch()
 
+    def waiting_gateway(self, run: str, waiting: bool, why: str = "") -> None:
+        """Say a run is waiting for a restarting Hermes gateway, and when it is not.
+
+        The heartbeat keeps the lease alive while nothing can run. Showing the wait in ``state``
+        and in the run's own entry makes `hermes talvan status` read `waiting for the gateway`
+        instead of a turn that is thinking, and the active list still says which run it is
+        (ENG-294).
+        """
+        with self._lock:
+            for entry in self.data.get("active", []):
+                if entry.get("run") == run:
+                    entry["waiting"] = "the gateway" if waiting else None
+                    entry["state"] = "waiting for the gateway" if waiting else "working"
+                    if waiting and why:
+                        entry["waiting_reason"] = str(why)[:200]
+                    elif not waiting:
+                        entry.pop("waiting_reason", None)
+                    break
+            self._settle_state()
+            self._touch()
+
     def _settle_state(self) -> None:
         """The one place ``state`` is decided, so the local line and Talvan read the same thing.
 
@@ -598,13 +628,18 @@ class Status:
         issue invisible (the seat read quiet while its threads were failing behind it). Paused,
         refused, error and the rest are a person's or the API's verdict and outrank it, and they
         outrank a run in flight too: a refusal while another run is open is still the reason the
-        seat stopped taking work, so ``working`` must not paint over it.
+        seat stopped taking work, so ``working`` must not paint over it. When every run in flight
+        is waiting for a restarting Hermes gateway, the seat says so instead of `working`.
         """
         if self.data.get("state") in ("starting", "paused", "refused", "error", "stopped",
                                       "no_token"):
             return
-        if self.data.get("active"):
-            self.data["state"] = "working"
+        active = self.data.get("active") or []
+        if active:
+            if all(entry.get("state") == "waiting for the gateway" for entry in active):
+                self.data["state"] = "waiting for the gateway"
+            else:
+                self.data["state"] = "working"
         elif self.data.get("dead"):
             self.data["state"] = "degraded"
         else:
@@ -1070,6 +1105,111 @@ class Seat:
         return ctx
 
     # -- one turn ----------------------------------------------------------
+    def _cancelled(self, heartbeat: Optional["Heartbeat"]) -> bool:
+        """Whether this run must stop now: the seat is stopping or Talvan cancelled the run."""
+        return (self._stopping or self.stop_event.is_set()
+                or (heartbeat is not None and heartbeat.cancel_event.is_set()))
+
+    def _wait_before_gateway_retry(self, seconds: float, heartbeat: Optional["Heartbeat"],
+                                   deadline: float, waiting_since: float) -> None:
+        """Sleep before trying the gateway again, in slices so a stop is heard at once.
+
+        The elapsed progress keeps moving so the session page shows the turn is still alive while
+        no model call can happen.
+        """
+        retry_at = min(time.monotonic() + max(0.0, seconds), deadline)
+        while not self._cancelled(heartbeat):
+            now = time.monotonic()
+            if now >= retry_at:
+                return
+            if heartbeat is not None:
+                heartbeat.set_progress({"elapsed_seconds": int(now - waiting_since),
+                                        "calls": 0, "files": 0})
+            time.sleep(min(GATEWAY_WAIT_POLL, retry_at - now))
+
+    @staticmethod
+    def _gateway_retryable(exc: TurnError) -> bool:
+        """Whether the gateway refused the turn before it did any work.
+
+        Only a refusal before a session starts may be tried again: a turn that already ran a
+        tool, spent tokens or wrote output has side effects and must not replay its brief.
+        """
+        return (exc.kind == "gateway" and not exc.calls and not exc.partial
+                and not exc.usage and not exc.session_id)
+
+    def _run_turn_when_gateway_ready(self, run: str, brief: str, turn_settings: Settings, *,
+                                     step_no: int, asked: Optional[thinking.Model],
+                                     heartbeat: Optional["Heartbeat"], deadline: float,
+                                     step_ceiling: float, continue_name: str = "",
+                                     extra_env: Optional[dict] = None) -> TurnResult:
+        """Run one turn now, or wait out a restarting Hermes gateway and run it once it is back.
+
+        While an update drains the gateway or it starts again, `hermes chat` refuses the turn
+        before any session exists: no model ran, no model-order step was taken and nothing was
+        spent. The seat keeps its lease with the heartbeat, shows `waiting for the gateway`, and
+        tries the same turn again until the step's own deadline (ENG-294).
+        """
+        wait = GATEWAY_RETRY_SECONDS
+        waiting_since: Optional[float] = None
+        waited_gateway = False
+        try:
+            while True:
+                if self._cancelled(heartbeat):
+                    raise TurnError("the Hermes turn was cancelled", kind="cancelled",
+                                    gateway_wait=waited_gateway)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    waited = " while waiting for the Hermes gateway" if waited_gateway else ""
+                    raise TurnError(
+                        f"the Hermes turn was stopped at its {max(1, round(step_ceiling))}s ceiling"
+                        + waited,
+                        kind="ceiling", gateway_wait=waited_gateway)
+                if waiting_since is not None:
+                    # The wait is over and the retried turn is starting: stop saying the seat is
+                    # waiting before the turn's own duration counts as wait (ENG-294).
+                    waited = time.monotonic() - waiting_since
+                    log.info("run %s: the gateway is back after %ds; the turn ran", run,
+                             int(waited))
+                    record("gateway.ready", run=run, step=step_no, waited_seconds=int(waited))
+                    self.status.waiting_gateway(run, False)
+                    waiting_since = None
+                try:
+                    turn = run_turn(
+                        brief, turn_settings,
+                        cancel=heartbeat.cancel_event if heartbeat else None,
+                        timeout=remaining,
+                        progress=heartbeat.set_progress if heartbeat else None,
+                        model=asked.model if asked else None,
+                        provider=asked.provider if asked else None,
+                        continue_name=continue_name, extra_env=extra_env)
+                except TurnError as exc:
+                    if exc.kind == "ceiling" and waited_gateway:
+                        # The last retry was given what was left of the step ceiling and ran out
+                        # of it inside the child: keep the wait in the sentence a person reads and
+                        # keep the partial answer the attempt had produced (ENG-294).
+                        raise TurnError(
+                            f"the Hermes turn was stopped at its {max(1, round(step_ceiling))}s "
+                            "ceiling while waiting for the Hermes gateway",
+                            stderr=exc.stderr, code=exc.code, partial=exc.partial,
+                            kind="ceiling", usage=exc.usage, session_id=exc.session_id,
+                            calls=exc.calls, gateway_wait=True) from None
+                    if not self._gateway_retryable(exc):
+                        raise
+                    if waiting_since is None:
+                        waiting_since = time.monotonic()
+                        waited_gateway = True
+                        log.warning("run %s: the Hermes gateway is not ready (%s); waiting for it",
+                                    run, exc)
+                        record("gateway.waiting", run=run, step=step_no, error=str(exc)[:300])
+                    self.status.waiting_gateway(run, True, str(exc))
+                    self._wait_before_gateway_retry(wait, heartbeat, deadline, waiting_since)
+                    wait = min(GATEWAY_RETRY_MAX, wait * 2)
+                    continue
+                return turn
+        finally:
+            if waiting_since is not None:
+                self.status.waiting_gateway(run, False)
+
     def think(self, run: str, ctx: dict, steers: Optional[list] = None,
               results: Optional[list] = None, step_no: int = 0,
               heartbeat: Optional["Heartbeat"] = None,
@@ -1142,20 +1282,30 @@ class Seat:
                                                 pending=pending,
                                                 owner_label=self.settings.owner_label)
                 log.debug("turn brief for %s:\n%s", run, brief[:4000])
+                # Under the floor, free the leftovers first, so this turn starts instead of
+                # dying with ENOSPC (ENG-287).
+                self.sweep_disk(why="low disk", low_only=True)
                 try:
                     turn_settings = self._turn_settings(ctx)
                     if cwd:
                         turn_settings = replace(turn_settings, cwd=str(cwd))
-                    turn = run_turn(brief, turn_settings,
-                                    cancel=heartbeat.cancel_event if heartbeat else None,
-                                    timeout=remaining,
-                                    progress=heartbeat.set_progress if heartbeat else None,
-                                    model=asked.model if asked else None,
-                                    provider=asked.provider if asked else None,
-                                    continue_name=continue_name, extra_env=extra_env)
+                    turn = self._run_turn_when_gateway_ready(
+                        run, brief, turn_settings, step_no=step_no, asked=asked,
+                        heartbeat=heartbeat, deadline=deadline, step_ceiling=step_ceiling,
+                        continue_name=continue_name, extra_env=extra_env)
                 except TurnError as exc:
                     if exc.partial:
                         last_partial = exc.partial
+                    if exc.kind == "disk":
+                        # The disk was full: sweep once and try the same turn again. Only
+                        # one retry on the same model, so a machine that is really out of
+                        # room ends the run with the plain message, never loops.
+                        swept = self.sweep_disk(why="disk full")
+                        if attempt == 0 and swept is not None and swept.freed_bytes > 0:
+                            log.info("run %s: disk was full; freed %s and trying the turn again",
+                                     run, swept.line())
+                            record("disk.retry", run=run, step=step_no, freed_gb=swept.freed_gb)
+                            continue
                     if exc.kind == "stalled":
                         # A thread that stops making progress is dead, not slow (ENG-128). This
                         # used to hand the run to the next model, which drove a thread that was
@@ -1171,8 +1321,11 @@ class Seat:
                     if not reason or not order or asked is None:
                         # The seat stopped this turn, Hermes would not start, or there is no next
                         # model to move to: the run ends saying why, keeping any switches or
-                        # earlier attempt usage already spent on this step.
-                        raise _stop_error(exc, asked, ran_model=(exc.kind != "start")) from None
+                        # earlier attempt usage already spent on this step. A ceiling reached
+                        # while waiting for the gateway called no model, so it is booked as such,
+                        # and a disk error named no model either.
+                        ran_model = exc.kind not in ("start", "disk") and not exc.gateway_wait
+                        raise _stop_error(exc, asked, ran_model=ran_model) from None
                     attempt_usage = (thinking.usage_report(exc.usage, models, asked)
                                      if exc.usage else {})
                     attempts.append(attempt_usage or thinking.unknown_usage())
@@ -1449,13 +1602,18 @@ class Seat:
         has_report = bool(report and (report.route or has_spend))
         model_err = _model_error(exc)
         record("turn.failed", run=run, failure_kind=exc.kind, error=str(exc)[:300])
-        if text or has_report:
+        # A turn killed by a full disk never ran, so there is no partial work: post the plain
+        # words as a failed step anyway, so the person reads why on the issue, not just a
+        # failed run with nothing on it (ENG-287).
+        if text or has_report or exc.kind == "disk":
             step_no = int(session.get("steps") or 0) + 1
             if text:
                 # The text is a message, so a text-only step ends the session. Say in that same
                 # step why it stopped, or the person reads half an answer as a finished one.
                 body = (f"{text}\n\n**Stopped before finishing:** {exc}. Above is the work it had "
                         "done; ask again to continue.")
+            elif exc.kind == "disk":
+                body = str(exc)
             else:
                 body = f"No model finished this turn. {exc}"
             try:
@@ -1485,6 +1643,78 @@ class Seat:
         except TalvanError as stop:
             log.debug("end %s with an error: %s", run, stop.message)
             return False
+
+    def _claim_lane(self, run: str, ctx: dict, session: dict,
+                    github: Optional[dict], gh: dict, meta: dict, hb) -> tuple:
+        """Claim a lane that resets and cut its branch (ENG-312).
+
+        A lane that will not reset is named with the file that blocked it and left alone; the
+        next free lane is tried. When none is left, returns lane None and the caller puts the
+        wake back with the reason. Returns (lane, ws, extra_env, lane_cwd, cancelled, failures).
+
+        A token shadowed by the profile's .env (ENG-228), a failed rescue push (ENG-117) or a
+        full disk (ENG-287) ends the run instead of trying another lane: the lane is released
+        and the exception is re-raised for drive() to tell the person.
+        """
+        failures: list[dict] = []
+        try:
+            pool = workspace_mod.LanePool(self.settings.lanes_dir)
+        except workspace_mod.WorkspaceError as exc:
+            log.warning("run %s: no lane: %s", run, exc)
+            record("workspace.failed", run=run, error=str(exc)[:300])
+            return None, None, None, None, False, [{"lane": "", "blocker": "",
+                                                     "error": str(exc)[:300]}]
+        skipped: set[str] = set()
+        while True:
+            lane = pool.acquire(cancel=hb.cancel_event, skip=skipped)
+            if lane is None:
+                break
+            try:
+                # Before any git call: a token the profile's .env would replace must stop
+                # the run here, not inside the turn as a pull request opened as the person.
+                workspace_mod.guard_run_token(gh)
+                ws = workspace_mod.prepare(
+                    lane.path, gh, resume=bool(meta.get("resume")),
+                    prev_workspace=meta.get("workspace") or {}, run=run,
+                    task=str(ctx.get("task") or ""),
+                    title=str(session.get("title") or ""), settings=self.settings)
+                if not github:
+                    ws = {**ws, "no_github": True}
+                lane_cwd = str(lane.path)
+                extra_env = workspace_mod.turn_env(gh, ws, lane.path)
+                hb.set_workspace(ws)
+                record("workspace.ready", run=run, branch=ws.get("branch"),
+                       lane=lane.name, host=ws.get("host"), token=bool(github))
+                if not github:
+                    log.warning(
+                        "run %s: no GitHub token in the run context; using lane %s on "
+                        "branch %s with this machine's own credentials", run, lane.name,
+                        ws.get("branch"))
+                    record("workspace.no_github", run=run, branch=ws.get("branch"),
+                           next="Talvan: link the repo to the issue's team, press "
+                                "Protect main, and give the app Contents: write and "
+                                "Administration: write")
+                return lane, ws, extra_env, lane_cwd, False, failures
+            except (workspace_mod.RescueError, workspace_mod.TokenShadowed):
+                # The run must stop, not move to another lane: leave this lane free for the
+                # next run and let drive() end the run with the reason (ENG-117, ENG-228).
+                lane.release()
+                raise
+            except workspace_mod.WorkspaceError as exc:
+                lane.release()
+                if disk.looks_full(str(exc)) or disk.cramped():
+                    # A full disk breaks every lane's git writes: stop here and let drive()
+                    # tell the person in plain words (ENG-287).
+                    raise
+                blocker = str(getattr(exc, "blocker", "") or "")
+                log.warning("run %s: lane %s would not reset%s: %s", run, lane.name,
+                            f" (blocked by {blocker})" if blocker else "", exc)
+                record("workspace.failed", run=run, lane=lane.name, blocker=blocker,
+                       error=str(exc)[:300])
+                failures.append({"lane": lane.name, "blocker": blocker,
+                                 "error": str(exc)[:300]})
+                skipped.add(lane.name)
+        return None, None, None, None, hb.cancel_event.is_set(), failures
 
     def _rescue_step(self, run: str, ctx: dict, session: dict, rescue: dict,
                      branch: str) -> Optional[dict]:
@@ -1542,6 +1772,35 @@ class Seat:
         except TalvanError as exc:
             log.warning("run %s: could not post the refusal: %s", run, exc.message)
         self.status.update_run(run, last_error=f"refused: {refusal.get('reason')}")
+
+    # -- disk --------------------------------------------------------------
+    def sweep_disk(self, *, why: str, low_only: bool = False) -> Optional[disk.Sweep]:
+        """Free what older runs left behind on this machine (ENG-287): leftover throwaway
+        Hermes homes and idle lane build caches. Never touches a live run's files.
+
+        With ``low_only`` nothing happens while the disk is above ``DISK_LOW_GB``: the seat
+        checks before a turn, not on every wake, so a healthy machine pays nothing.
+        """
+        if low_only:
+            free = disk.temp_free_gb()
+            if free is not None and free >= disk.DISK_LOW_GB:
+                return None
+            # Under the floor a sweep runs at most once every ten minutes: checking before
+            # every single turn would walk the lane caches for no reason.
+            now = time.monotonic()
+            if now - getattr(self, "_disk_swept_at", 0.0) < 600.0:
+                return None
+            self._disk_swept_at = now
+        try:
+            result = disk.sweep()
+        except Exception as exc:  # noqa: BLE001 - freeing disk is never worth failing a run for
+            log.debug("disk sweep skipped: %s", exc)
+            return None
+        if result.paths:
+            log.info("disk sweep (%s): %s", why, result.line())
+            record("disk.swept", why=why, freed_gb=result.freed_gb, paths=len(result.paths),
+                   freed=result.paths[:20])
+        return result
 
     def drive(self, run: str) -> None:
         assert self.client is not None
@@ -1602,116 +1861,99 @@ class Seat:
             origin = session.get("origin") if isinstance(session.get("origin"), dict) else {}
             on_issue = origin.get("kind") == "tracker_issue"
             if self.settings.lanes_dir and (github or on_issue):
+                gh = github or {
+                    "branch_prefix": workspace_mod.seat_prefix(str(agent.get("handle") or ""))
+                }
                 try:
-                    pool = workspace_mod.LanePool(self.settings.lanes_dir)
-                    lane = pool.acquire(cancel=hb.cancel_event)
+                    lane, ws, extra_env, lane_cwd, cancelled, lane_failures = self._claim_lane(
+                        run, ctx, session, github, gh, meta, hb)
+                except workspace_mod.RescueError as exc:
+                    # Local commits live only on this machine and could not be saved: stop,
+                    # leave the lane as it is, and say so on the issue (ENG-117).
+                    log.warning("run %s: could not save local commits: %s", run, exc)
+                    record("workspace.rescue_failed", run=run, commits=exc.commits,
+                           branch=exc.branch, target=exc.target, error=str(exc)[:300])
+                    if on_issue:
+                        try:
+                            out = self._rescue_step(
+                                run, ctx, session,
+                                {"commits": exc.commits, "branch": exc.target,
+                                 "failed": True, "error": str(exc)},
+                                exc.branch)
+                            if out is not None:
+                                posted = True
+                        except TalvanError as note_err:
+                            log.warning("run %s: could not note the unsaved commits: %s",
+                                        run, note_err.message)
+                    try:
+                        self.client.end(run, error=str(exc)[:400])  # type: ignore[union-attr]
+                    except TalvanError as stop:
+                        log.warning("run %s: end after the failed rescue: %s",
+                                    run, stop.message)
+                    session_state = "failed"
+                    ended_early = True
+                    return
+                except workspace_mod.TokenShadowed as exc:
+                    # Not a lane to run without: with no lane the turn would fall back to this
+                    # machine's own credentials, which is the shadow itself. End the run with
+                    # the line to delete, and leave the lane free for the next one.
+                    log.error("run %s: %s", run, exc)
+                    record("workspace.token_shadowed", run=run, error=str(exc)[:300])
+                    self.status.update_run(run, last_error=f"token shadowed: {exc}"[:300])
+                    try:
+                        self.client.end(run, error=str(exc))  # type: ignore[union-attr]
+                        ended_early = True
+                    except TalvanError as end_exc:
+                        # Try once more in the finally with the same reason: a plain end
+                        # there would read to the person as answered (ENG-228).
+                        log.warning("run %s: could not end it as refused (%s)", run, end_exc.message)
+                        refused_error = str(exc)
+                    return
                 except workspace_mod.WorkspaceError as exc:
-                    log.warning("run %s: no lane: %s", run, exc)
+                    # A plain reset failure is handled inside _claim_lane, which names the
+                    # blocking file and tries the next lane (ENG-312). Only a full disk ends
+                    # the run here before any turn (ENG-287).
+                    log.warning("run %s: workspace not ready: %s", run, exc)
                     record("workspace.failed", run=run, error=str(exc)[:300])
-                    lane = None
-                if lane is None and hb.cancel_event.is_set():
+                    err = TurnError(disk.disk_error_text(), kind="disk")
+                    log.error("run %s: %s", run, err)
+                    ended_early = self._fail_turn(run, err, session, ctx=ctx)
+                    lost_error = err
+                    session_state = "failed"
+                    return
+                if cancelled:
                     log.info("run %s: cancelled while waiting for a lane", run)
                     return
-                if lane is not None:
-                    gh = github or {
-                        "branch_prefix": workspace_mod.seat_prefix(str(agent.get("handle") or ""))
-                    }
+                if lane is None:
+                    # No lane would reset: never start a turn with no lane (ENG-312). The run
+                    # ends through the same failed path a stopped turn takes, so the seat's
+                    # status records the reason and a failed ending is given back the same way.
+                    # No step is posted: no turn ran, and Talvan's ending carries the reason.
+                    reason = workspace_mod.no_lane_reason(lane_failures)
+                    log.warning("run %s: %s", run, reason)
+                    record("workspace.no_lane", run=run, reason=reason,
+                           failures=lane_failures)
+                    lane_error = TurnError(reason, kind="no_lane")
+                    ended_early = self._fail_turn(run, lane_error, session)
+                    # If that ending did not land, the finally retries it with the same reason
+                    # rather than closing the run as answered (ENG-109).
+                    lost_error = lane_error
+                    session_state = "failed"
+                    return
+                ctx = {**ctx, "talvan_workspace": ws, "wake": meta}
+                rescue = ws.get("rescue") or {}
+                if rescue and on_issue:
                     try:
-                        # Before any git call: a token the profile's .env would replace must stop
-                        # the run here, not inside the turn as a pull request opened as the person.
-                        workspace_mod.guard_run_token(gh)
-                        ws = workspace_mod.prepare(
-                            lane.path, gh, resume=bool(meta.get("resume")),
-                            prev_workspace=meta.get("workspace") or {}, run=run,
-                            task=str(ctx.get("task") or ""),
-                            title=str(session.get("title") or ""), settings=self.settings)
-                        if not github:
-                            ws = {**ws, "no_github": True}
-                        lane_cwd = str(lane.path)
-                        extra_env = workspace_mod.turn_env(gh, ws, lane.path)
-                        hb.set_workspace(ws)
-                        ctx = {**ctx, "talvan_workspace": ws, "wake": meta}
-                        record("workspace.ready", run=run, branch=ws.get("branch"),
-                               lane=lane.name, host=ws.get("host"), token=bool(github))
-                        if not github:
-                            log.warning(
-                                "run %s: no GitHub token in the run context; using lane %s on "
-                                "branch %s with this machine's own credentials", run, lane.name,
-                                ws.get("branch"))
-                            record("workspace.no_github", run=run, branch=ws.get("branch"),
-                                   next="Talvan: link the repo to the issue's team, press "
-                                        "Protect main, and give the app Contents: write and "
-                                        "Administration: write")
-                        rescue = ws.get("rescue") or {}
-                        if rescue and on_issue:
-                            try:
-                                out = self._rescue_step(run, ctx, session, rescue,
-                                                        str(ws.get("branch") or ""))
-                                if out is not None:
-                                    session = {**session,
-                                               "steps": int(session.get("steps") or 0) + 1}
-                                    steps = max(steps, 1)
-                                    posted = True
-                            except TalvanError as exc:
-                                log.warning("run %s: could not note the rescue on the issue: %s",
-                                            run, exc.message)
-                    except workspace_mod.RescueError as exc:
-                        # Local commits live only on this machine and could not be saved: stop,
-                        # leave the lane as it is, and say so on the issue (ENG-117).
-                        log.warning("run %s: could not save local commits: %s", run, exc)
-                        record("workspace.rescue_failed", run=run, commits=exc.commits,
-                               branch=exc.branch, target=exc.target, error=str(exc)[:300])
-                        if on_issue:
-                            try:
-                                out = self._rescue_step(
-                                    run, ctx, session,
-                                    {"commits": exc.commits, "branch": exc.target,
-                                     "failed": True, "error": str(exc)},
-                                    exc.branch)
-                                if out is not None:
-                                    posted = True
-                            except TalvanError as note_err:
-                                log.warning("run %s: could not note the unsaved commits: %s",
-                                            run, note_err.message)
-                        lane.release()
-                        lane = None
-                        try:
-                            self.client.end(run, error=str(exc)[:400])  # type: ignore[union-attr]
-                        except TalvanError as stop:
-                            log.warning("run %s: end after the failed rescue: %s",
-                                        run, stop.message)
-                        session_state = "failed"
-                        ended_early = True
-                        return
-                    except workspace_mod.TokenShadowed as exc:
-                        # Not a lane to run without: with no lane the turn would fall back to this
-                        # machine's own credentials, which is the shadow itself. End the run with
-                        # the line to delete, and leave the lane free for the next one.
-                        log.error("run %s: %s", run, exc)
-                        record("workspace.token_shadowed", run=run, error=str(exc)[:300])
-                        self.status.update_run(run, last_error=f"token shadowed: {exc}"[:300])
-                        lane.release()
-                        lane = None
-                        ws = None
-                        extra_env = None
-                        lane_cwd = None
-                        try:
-                            self.client.end(run, error=str(exc))  # type: ignore[union-attr]
-                            ended_early = True
-                        except TalvanError as end_exc:
-                            # Try once more in the finally with the same reason: a plain end
-                            # there would read to the person as answered (ENG-228).
-                            log.warning("run %s: could not end it as refused (%s)", run, end_exc.message)
-                            refused_error = str(exc)
-                        return
-                    except workspace_mod.WorkspaceError as exc:
-                        log.warning("run %s: workspace not ready: %s", run, exc)
-                        record("workspace.failed", run=run, error=str(exc)[:300])
-                        lane.release()
-                        lane = None
-                        ws = None
-                        extra_env = None
-                        lane_cwd = None
+                        out = self._rescue_step(run, ctx, session, rescue,
+                                                str(ws.get("branch") or ""))
+                        if out is not None:
+                            session = {**session,
+                                       "steps": int(session.get("steps") or 0) + 1}
+                            steps = max(steps, 1)
+                            posted = True
+                    except TalvanError as exc:
+                        log.warning("run %s: could not note the rescue on the issue: %s",
+                                    run, exc.message)
             if self.settings.thread_continue and session.get("id"):
                 continue_name = f"talvan-{session['id']}"
             while not self.stop_event.is_set() and not hb.cancel_event.is_set():
@@ -1724,8 +1966,9 @@ class Seat:
                                       cwd=lane_cwd, extra_env=extra_env,
                                       continue_name=continue_name)
                 except TurnError as exc:
-                    if hb.cancel_event.is_set():
-                        log.info("run %s: the turn was stopped (%s)", run, hb.cancel_reason)
+                    if hb.cancel_event.is_set() or exc.kind == "cancelled":
+                        log.info("run %s: the turn was stopped (%s)", run,
+                                 hb.cancel_reason or "the seat is stopping")
                         return
                     log.error("run %s: %s", run, exc)
                     ended_early = self._fail_turn(run, exc, session,
@@ -2084,6 +2327,10 @@ class Seat:
         if how == "a terminal":
             log.warning("this seat was started by hand, so nothing starts it again when it "
                         "exits. `hermes talvan install-boot` makes launchd keep it running.")
+
+        # Disk: a week of connect/setup runs and lane builds fills the machine until turns
+        # die with no reason shown (ENG-287). Free what an older run left, and say how much.
+        self.sweep_disk(why="start")
 
         if once:
             return self._run_once()

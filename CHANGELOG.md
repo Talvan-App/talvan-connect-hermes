@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.12.3 — 2027-01-02
+## 0.12.6 — 2027-01-02
 
 Each Hermes profile gets its own launchd job, so a second profile no longer overwrites the first (ENG-315).
 
@@ -10,6 +10,94 @@ Each Hermes profile gets its own launchd job, so a second profile no longer over
 - Tests: two profiles install side by side without rewriting each other, status and doctor read the active profile's job, uninstall removes only its own job, and the old shared job is moved only for its own profile.
 
 What to do: update, then run `hermes talvan install-boot` from a named profile that was started under the old shared job, and restart the seat when idle.
+
+## 0.12.5 — 2027-01-02
+
+A lane that will not reset no longer starts a turn with no lane (ENG-312).
+
+- **The blocking file is named.** `workspace.blocked_path` reads the path out of git's own
+  message (a leftover `index.lock`, or an untracked file a checkout refused to overwrite);
+  `WorkspaceError` carries it as `blocker` and keeps git's stderr.
+- **The next free lane is tried.** A lane that fails `prepare` is skipped and another is
+  claimed; the log line and `workspace.failed` record name the lane and the blocker.
+- **No lane works: the run ends failed through the failed-turn path.** Instead of `lane=None`
+  and a turn with `cwd` unset, the run ends with a plain sentence naming the file and saying
+  nothing ran; `workspace.no_lane` and `turn.failed` (`failure_kind=no_lane`) go on the events
+  record. It ends the same way a stopped turn does, so the reason is on the seat's run record
+  and a refused ending is given back again, never closed as an answer. No step is posted: no
+  turn ran, and Talvan's `Not started: No lane could be reset: <file> blocked lane1…` line
+  carries the reason on the run and on the issue.
+- **Main's lane checks still run inside the retry.** A shadowed GitHub token refuses the run
+  (ENG-228), a failed rescue push stops it (ENG-117), and a full disk ends it with the disk
+  message (ENG-287) instead of trying the next lane.
+- **Tests**: `tests/test_workspace_lane.py` (blocker parsing, stderr kept) and
+  `tests/test_lane_reset.py` (fall-over to lane2; every lane blocked ends the wake with the
+  file named and no turn; a refused ending is given back again).
+
+## 0.12.4 — 2027-01-02
+
+A seat's brief lists its tools one line each instead of pasting their JSON schemas (ENG-327).
+
+- **One line per tool**: `name(arg, arg?) — one sentence`, args from the tool's schema
+  properties, `?` on the optional ones, the description cut to its first sentence at 80
+  characters. Nested object fields show on the same line (`issues[{issue, title?}]`,
+  `brief?{found, look_at{kind, label?, url?}}`), one sentence never ends at an abbreviation
+  such as `e.g.`, and a description with no sentence still renders. The 26 tools this seat's
+  own wake offered were 42,720 characters of pretty JSON; one line each is 3,860, and the
+  whole brief drops from 48,582 to 9,278 characters.
+- **No counts in the brief**: the sentence repeating the note-shape counts (words a sentence,
+  paragraph, repeats, characters) is gone; the three-part note shape and the refusal retry stay.
+  Talvan's own refusal still names the counts when a note breaks the rule.
+
+## 0.12.2 — 2027-01-02
+
+Turn-side Tracker reads find the seat's own token when the gateway serves a named profile (ENG-293).
+
+- **Profile-aware token resolution**: `secrets.hermes_home()` now asks Hermes'
+  `get_hermes_home()` first, so `talvan_get_issue` / `talvan_search_issues` / `talvan_receipt` in a
+  turn find the seat's profile `.env` (for example `~/.hermes/profiles/patch/.env`) instead of
+  only the gateway's default `~/.hermes/.env`. `HERMES_SESSION_PROFILE` is used as a fallback.
+
+## 0.12.1 — 2026-12-31
+
+A turn that starts while the Hermes gateway is restarting waits for it and answers after the restart, instead of failing the run and spending the review round (ENG-294).
+
+- `hermes_turn.gateway_unavailable` recognises the errors `hermes chat` gives before any session
+  exists while the gateway drains a pending update or starts again (`Gateway draining:
+  update_paused`, `Gateway starting`, `Gateway connection failed; no local fallback`, `Gateway
+  could not start`, `Gateway inaccessible`, ...). Such a turn is `TurnError(kind="gateway")`: no
+  model ran, so it is never reported as a model failure. A mid-turn `Gateway disconnected` stays
+  a failure because its outcome is unknown.
+- `Seat._run_turn_when_gateway_ready` waits out the gateway with its heartbeat keeping the lease
+  alive, backs off between tries (5 s doubling to 30 s), and runs the same brief on the same
+  model once the gateway is back. Waiting does not spend one of the three model attempts, does
+  not move down Talvan's model order, and does not end the run as a model error. A stop or a
+  Talvan cancel during the wait ends at once and gives the run back.
+- Seat status shows the wait: `status.json` `state` and the run's `active` entry read `waiting
+  for the gateway` (`hermes talvan status` prints `Running — waiting for the gateway on
+  “task”.`), and setup/restart treat a waiting seat as working. Heartbeats keep the elapsed
+  progress moving while the turn cannot start.
+- Docs: `README.md` and `docs/architecture.md` (reliability rows). Version 0.12.1.
+
+## 0.11.4 — 2026-12-30
+
+Throwaway folders and old lane caches no longer fill the Studio disk until turns die (ENG-287).
+
+- **Connect and setup tests leave nothing behind**: they no longer run the real `hermes config
+  set` against a throwaway `HERMES_HOME` (which made Hermes install its default plugins, about
+  750 MB, in a detached pass that outlived the test). The wizard's calls are recorded and
+  asserted; each test removes its temp home when it ends, pass or fail.
+- **`hermes talvan clean`** frees throwaway homes older than 30 minutes (`talvan-connect-*`,
+  `talvan-setup-*`, `talvan-tpl-probe*`) that no process holds open, and lane build caches idle
+  for 72 hours. It prints how much it freed and the free space after; `--dry-run` lists them.
+  The seat does the same sweep at start and before a turn while under 20 GB free.
+- **A full disk is never silent**: a turn that cannot write its brief, or whose git or Hermes
+  fails on ENOSPC, ends failed with a plain sentence that names `hermes talvan clean`, posted as
+  the failed step and on the run's ending. A turn that finished with an answer is kept even when
+  its error output mentions a full disk, and a stopped turn is only called a disk error when the
+  disk really is cramped.
+- The sweep and the disk code live in `talvan_linked/disk.py`; tests cover the sweep rules, the
+  `clean` output, and the seat's full-disk ending.
 
 ## 0.11.3 — 2026-12-30
 
