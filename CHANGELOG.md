@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.2 — 2027-01-02
+
+Turn-side Tracker reads find the seat's own token when the gateway serves a named profile (ENG-293).
+
+- **Profile-aware token resolution**: `secrets.hermes_home()` now asks Hermes'
+  `get_hermes_home()` first, so `talvan_get_issue` / `talvan_search_issues` / `talvan_receipt` in a
+  turn find the seat's profile `.env` (for example `~/.hermes/profiles/patch/.env`) instead of
+  only the gateway's default `~/.hermes/.env`. `HERMES_SESSION_PROFILE` is used as a fallback.
+
 ## 0.12.1 — 2026-12-31
 
 A turn that starts while the Hermes gateway is restarting waits for it and answers after the restart, instead of failing the run and spending the review round (ENG-294).
