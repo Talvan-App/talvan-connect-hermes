@@ -57,6 +57,7 @@ Then open Talvan and message the agent. Nothing needs a config file.
 | `hermes talvan pending` | asks from other people that did not run |
 | `hermes talvan ask -p "…"` | start work from this machine |
 | `hermes talvan start` / `stop` / `restart` | the background service |
+| `hermes talvan clean` | free throwaway folders and idle lane caches an older run left, and say how much it freed |
 | `hermes talvan doctor` | a full check, with a fix line for each problem |
 
 `hermes talvan` with no command is the one to remember: it answers "is it
@@ -286,6 +287,7 @@ change the turn's task, its rules or what it may send.
 | --- | --- |
 | `hermes talvan status` | state, run, task, last wake/step/heartbeat, boot agent |
 | `hermes talvan doctor` | token + where it lives, the seat and machine, turn argv, supervisor, boot agent, gate warnings (`--json` for a bug report) |
+| `hermes talvan clean` | free leftover throwaway Hermes homes and idle lane build caches (`--dry-run` lists them) |
 | `hermes talvan run` | foreground supervisor (`--once`, `--wait`, `-v`) |
 | `hermes talvan token` | store the `tvr_` token (hidden prompt; `--stdin` for scripts) |
 | `hermes talvan ask` | start a run from this machine |
@@ -312,10 +314,22 @@ workstation:
   exclusive lock for the run; a second concurrent run takes the next lane. Released on end.
 - **Branch**: a new branch under Talvan's `branch_prefix` (`seat/<handle>/<issue>-<run tail>`)
   off the default branch, or the branch a resumed wake already owns (`wake.workspace.branch`).
-  A new branch starts clean; a resumed lane keeps its uncommitted work.
+  A new branch starts clean; a resumed lane keeps its uncommitted work. The tail of the run id
+  (`run[-8:]`) makes the branch unique per run, not per day.
+- **Rescue**: before a resumed lane is reset to `origin/<branch>`, commits only on this
+  machine are pushed to `wip/<branch>-rescue-<UTC date>-<run tail>` (ENG-117). Each rescue
+  takes its own name and never overwrites one origin already holds, so a second rescue of the
+  same branch on the same day keeps both. One step then tells the issue how many were saved and
+  that the run starts again from the branch. If that push fails, the lane is left untouched and
+  the run stops with the reason on the issue.
 - **Token**: the run's GitHub installation token goes to the turn as `TALVAN_GITHUB_TOKEN`
   (also `GH_TOKEN` / `GITHUB_TOKEN` for `gh`) plus a private askpass script, so plain
   `git push origin <branch>` and `gh pr create` work. It is never printed in the brief.
+  Never put a `GH_TOKEN` / `GITHUB_TOKEN` line in the seat profile's `.env`: Hermes loads that
+  file over the turn's environment, so the line would replace the run's token and every pull
+  request would be opened as you, who could then never approve it (ENG-228). The seat refuses
+  such a run before any git call and names the line to delete; `hermes talvan doctor` says the
+  same before a run is lost.
 - **Brief**: a `## Your repository and branch` section tells the model the repo, branch, work
   directory, token env names, and the one-PR rule (never merge).
 - **Workspace**: every heartbeat and the end carries `workspace` (`host`, `branch`, `worktree`,
@@ -424,6 +438,7 @@ through the credential route.
 | Several runs at once | `concurrency` slots (default 4); each holds its own long-poll, heartbeat and turn, so one long turn never delays a claim in another |
 | Lease | heartbeat every 25 s; Talvan's lease is 90 s, the claim 30 s |
 | A bad gateway | a 5xx from the edge is retried; one blip never shows as `error`, and the next successful poll clears the state and message |
+| A restarting Hermes gateway | a turn Hermes refuses with `Gateway draining` / `Gateway starting` / `Gateway connection failed` is not a failed turn: the seat keeps the lease with its heartbeat, `status` reads `waiting for the gateway`, and the same turn is retried until the step ceiling; no model was tried, so no model order step is spent and a review round is still answered (ENG-294) |
 | A long turn | the heartbeat carries `progress` (`elapsed_seconds`, `calls`, `files`), so the run page shows `7m 12s · 84 calls · 3 files` while the model works |
 | Silence | a turn is stopped after `turn_idle_seconds` with no stream event, or `turn_first_event_seconds` to the first; `turn_timeout_seconds` is only the hard ceiling |
 | A thread that goes quiet | the run ends failed with a plain reason and the thread is recorded dead (`dead` in the status file, `thread.dead` in `events.jsonl`); the next wake opens a fresh thread, and `status` reads `degraded: N stalled threads (id)` instead of `idle`. `attached` names the newest thread a live run is on, so a stall in one slot leaves the others attached, and the state cannot be written back to `idle` while a dead thread is on the record |
@@ -434,6 +449,7 @@ through the credential route.
 | Revoked token | `401/403` parks the seat with a loud log line; re-link and `hermes talvan token` |
 | Stop/steer | `/heartbeat` answers `cancel`/`steers`; a cancel kills the running turn and gives the run back |
 | No token yet | the supervisor parks and re-checks every 60 s, so pasting one starts it without a restart |
+| Full disk | a turn that cannot write its brief says why and names `hermes talvan clean` instead of dying silently; the seat sweeps old throwaway homes and idle lane caches at start and before a turn while under 20 GB free |
 | Event log | `events.jsonl` rotates at 2 MB and keeps one backup, so a long-lived seat cannot fill a disk |
 
 ## Tests

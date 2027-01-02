@@ -58,6 +58,11 @@ class Parser(unittest.TestCase):
         self.assertEqual(args.command, "connect")
         self.assertEqual(args.code, "ABCD-1234")
 
+    def test_clean_takes_dry_run(self):
+        args = parse(["clean", "--dry-run"])
+        self.assertEqual(args.command, "clean")
+        self.assertTrue(args.dry_run)
+
 
 if __name__ == "__main__":
     unittest.main()

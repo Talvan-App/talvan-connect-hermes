@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from mock_talvan import MockTalvan  # noqa: E402
-from talvan_linked import __version__, protocol, supervisor  # noqa: E402
+from talvan_linked import __version__, disk, protocol, supervisor  # noqa: E402
 from talvan_linked.config import Settings  # noqa: E402
 from talvan_linked.supervisor import Seat  # noqa: E402
 
@@ -39,8 +39,16 @@ class SeatCase(unittest.TestCase):
         os.environ["TALVAN_FAKE_SLEEP"] = "0"
         self.mock = MockTalvan()
         self.base = self.mock.start()
+        # Every seat start sweeps old throwaway homes. Keep that sweep out of the real
+        # $TMPDIR during tests: a test seat may only touch the temp folders it made (ENG-287).
+        self._temp_dirs = disk._temp_dirs
+        disk._temp_dirs = lambda: []
+        self._cache_dirs = disk.lane_cache_dirs
+        disk.lane_cache_dirs = lambda cache_root=None: []
 
     def tearDown(self):
+        disk._temp_dirs = self._temp_dirs
+        disk.lane_cache_dirs = self._cache_dirs
         self.mock.stop()
         os.environ.clear()
         os.environ.update(self.env_backup)

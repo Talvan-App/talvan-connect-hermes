@@ -51,6 +51,7 @@ itself off as the seat's own words.
 | `supervisor.py` | `Status`, `Heartbeat`, `Seat`, the slot pool | the only place that decides what runs and when |
 | `hermes_turn.py` | spawn `hermes --usage-file … chat`, parse its stream and ledger | the turn is a subprocess with timers, not a library call; its failure modes are its own |
 | `workspace.py` | the coding seat's lane pool, branch cut and GitHub token env | git and the filesystem are the only state outside Talvan; one module owns them |
+| `disk.py` | free old throwaway homes and idle lane caches; the full-disk message | housekeeping outside Talvan; the seat sweeps at start and before a turn, and `hermes talvan clean` does it by hand (ENG-287) |
 | `thinking.py` | model order from `models`/`routes`, failure classification, step `usage`/`route` reports | pure translation between Talvan's agent-page order, Hermes' usage ledger and what a step reports |
 | `prompt.py` | build the brief, parse the answer | the prompt is the product surface the model sees; tests pin its phrases |
 | `notes.py` | check calls before posting: Talvan's note shape (port of `tracker/words.rs`) and the one-line why | a refusal costs a step and a turn; asking before posting costs neither the step nor the record |
@@ -59,7 +60,7 @@ itself off as the seat's own words.
 | `boot.py` | launchd job | macOS-only packaging, must not leak into the loop |
 | `update.py` | the fingerprint of the plugin tree, and the watcher that reports a change once no run is in flight | an update is somebody else's job; when the seat starts running it is this file's (ENG-105) |
 | `guide.py` | the status panel and the words setup uses | the human screen is pinned by tests, separate from argv parsing |
-| `cli.py` / `tool.py` | `hermes talvan …`, `/talvan`, `talvan_status` | operator surface; read-only except `setup`, `start`, `stop`, `restart`, `run`, `token`, `ask` |
+| `cli.py` / `tool.py` | `hermes talvan …`, `/talvan`, `talvan_status` | operator surface; read-only except `setup`, `start`, `stop`, `restart`, `run`, `token`, `ask`, `clean` |
 
 ## State on disk
 
@@ -136,6 +137,7 @@ inside each run. The mono copy is deleted in the same change; mono keeps the wir
 | model fails while an order has a next model | `supervisor.think` moves to the next model in `routes.order` and reports which model was left and why in `route` (and `note` when more than one) |
 | turn silent for 180 s / no first event in 600 s | `hermes_turn.py` kills the child and names the thread it was on; the thread is dead, not slow, so `supervisor.think` never hands it to the next model. `Status.mark_dead` records it (`dead`: id, time, reason), drops it from the run's `active.thread` and repoints `attached` at a live thread (or none), the run ends failed with a plain reason, and the next wake opens a fresh thread. `Status.set` settles `state` from the facts, so a resumed pause cannot write `idle` over a degraded pool; `status` reads `degraded: N stalled threads` until the seat restarts (ENG-128) |
 | turn over the hard ceiling | `turn_timeout_seconds` |
+| gateway restarting or unreachable when a turn starts | `hermes_turn.gateway_unavailable` recognises Hermes' `Gateway draining: update_paused`, `Gateway starting`, `Gateway connection failed` and sibling errors. `supervisor.Seat._run_turn_when_gateway_ready` waits with the heartbeat keeping the lease, shows `waiting for the gateway` in the status file and `status` panel, and tries the same turn again until the step ceiling. No model was called, so no model is blamed, the order does not move, and a review round is answered after the restart instead of being spent (ENG-294) |
 | gateway restart mid-turn | the run is given back; the next wake re-attaches and resumes at the last committed step |
 | second supervisor starts | `flock` makes it wait; `status` shows the holder |
 | two runs at once | each thread owns its status entry and heartbeat; `status` lists `active` runs |

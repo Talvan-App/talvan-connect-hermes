@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.11.5 — 2026-12-31
+## 0.12.2 — 2027-01-02
 
 Turn-side Tracker reads find the seat's own token when the gateway serves a named profile (ENG-293).
 
@@ -8,6 +8,103 @@ Turn-side Tracker reads find the seat's own token when the gateway serves a name
   `get_hermes_home()` first, so `talvan_get_issue` / `talvan_search_issues` / `talvan_receipt` in a
   turn find the seat's profile `.env` (for example `~/.hermes/profiles/patch/.env`) instead of
   only the gateway's default `~/.hermes/.env`. `HERMES_SESSION_PROFILE` is used as a fallback.
+
+## 0.12.1 — 2026-12-31
+
+A turn that starts while the Hermes gateway is restarting waits for it and answers after the restart, instead of failing the run and spending the review round (ENG-294).
+
+- `hermes_turn.gateway_unavailable` recognises the errors `hermes chat` gives before any session
+  exists while the gateway drains a pending update or starts again (`Gateway draining:
+  update_paused`, `Gateway starting`, `Gateway connection failed; no local fallback`, `Gateway
+  could not start`, `Gateway inaccessible`, ...). Such a turn is `TurnError(kind="gateway")`: no
+  model ran, so it is never reported as a model failure. A mid-turn `Gateway disconnected` stays
+  a failure because its outcome is unknown.
+- `Seat._run_turn_when_gateway_ready` waits out the gateway with its heartbeat keeping the lease
+  alive, backs off between tries (5 s doubling to 30 s), and runs the same brief on the same
+  model once the gateway is back. Waiting does not spend one of the three model attempts, does
+  not move down Talvan's model order, and does not end the run as a model error. A stop or a
+  Talvan cancel during the wait ends at once and gives the run back.
+- Seat status shows the wait: `status.json` `state` and the run's `active` entry read `waiting
+  for the gateway` (`hermes talvan status` prints `Running — waiting for the gateway on
+  “task”.`), and setup/restart treat a waiting seat as working. Heartbeats keep the elapsed
+  progress moving while the turn cannot start.
+- Docs: `README.md` and `docs/architecture.md` (reliability rows). Version 0.12.1.
+
+## 0.11.4 — 2026-12-30
+
+Throwaway folders and old lane caches no longer fill the Studio disk until turns die (ENG-287).
+
+- **Connect and setup tests leave nothing behind**: they no longer run the real `hermes config
+  set` against a throwaway `HERMES_HOME` (which made Hermes install its default plugins, about
+  750 MB, in a detached pass that outlived the test). The wizard's calls are recorded and
+  asserted; each test removes its temp home when it ends, pass or fail.
+- **`hermes talvan clean`** frees throwaway homes older than 30 minutes (`talvan-connect-*`,
+  `talvan-setup-*`, `talvan-tpl-probe*`) that no process holds open, and lane build caches idle
+  for 72 hours. It prints how much it freed and the free space after; `--dry-run` lists them.
+  The seat does the same sweep at start and before a turn while under 20 GB free.
+- **A full disk is never silent**: a turn that cannot write its brief, or whose git or Hermes
+  fails on ENOSPC, ends failed with a plain sentence that names `hermes talvan clean`, posted as
+  the failed step and on the run's ending. A turn that finished with an answer is kept even when
+  its error output mentions a full disk, and a stopped turn is only called a disk error when the
+  disk really is cramped.
+- The sweep and the disk code live in `talvan_linked/disk.py`; tests cover the sweep rules, the
+  `clean` output, and the seat's full-disk ending.
+
+## 0.11.3 — 2026-12-30
+
+The seat's note check now matches Talvan's fitted rule (ENG-276), so it stops refusing the reports
+seats actually write.
+
+- **Fitted limits**: an empty note, a sentence over 60 words, a paragraph over 300, a sentence of
+  5 words or more written over 3 times, or a summary over 4,000 characters is refused; identifiers
+  in the prose are allowed. The brief states the new numbers before the first try.
+- **An empty note is caught before posting**: a comment or finish with no summary is flagged as
+  the empty note Talvan refuses; clearing an issue's description is not a note and is left alone.
+- **Same counts as the server**: `notes.count` returns words, sentence, paragraph, repeats and
+  characters, pinned to the same totals for the 14 captured reports.
+
+What to do: update, then restart the seat when it is idle.
+
+## 0.11.2 — 2026-12-28
+
+A resumed lane that holds commits only on this machine saves them before it starts again (ENG-117).
+
+- **Rescue before reset**: when a resumed wake resets the lane to `origin/<branch>`, commits
+  that origin does not have are first pushed to `wip/<branch>-rescue-<UTC date>-<run tail>`, so
+  work a failed run left behind is never dropped silently. The workspace record carries
+  `rescue: {commits, branch}`.
+- **One line on the issue**: the run posts one step with a `tracker_comment_issue` call saying
+  how many local commits were saved and that it starts from the branch; branch names go in
+  `details`, so the note passes Talvan's word rule.
+- **Refused rescue push stops**: if the push fails (no token, no network) the lane is left
+  untouched, the run stops with the reason, and the issue is told the same way.
+- **One name per rescue**: the rescue name carries the tail of the rescuing run, and a name
+  origin already holds is never overwritten (the next name is tried, up to four). Before this
+  the name carried only the date, so a second rescue of the same branch on the same day met the
+  first rescue's name, the push was refused as non-fast-forward, and every retry failed the same
+  way until the date rolled over.
+- Branch names already end in the run id's tail (`branch_name` uses `run[-8:]`), so each run
+  of an issue gets its own branch and worktree. Tests: the rescue, the refused push, a fresh
+  branch resetting, two rescues of one branch in one day, a name already taken, and the note
+  text against the note rule.
+
+## 0.11.1 — 2026-12-27
+
+A GitHub token in the profile's `.env` no longer quietly replaces a coding run's own token (ENG-228).
+
+- **Why**: Hermes loads the profile's `.env` over the environment a turn starts with, and its
+  launch-only exceptions do not include GitHub tokens. A `GH_TOKEN=` line left over from an
+  outage made `gh pr create` open every pull request as the person; under Talvan's last-pusher
+  approval rule they could never approve their own pull request, and nothing said why for a day.
+- **The seat refuses such a run**: when the run has a token, `workspace.guard_run_token` reads the
+  one `.env` the turn will load (`HERMES_HOME/.env`; profiles are islands, so no other) and, if it
+  sets `GH_TOKEN` or `GITHUB_TOKEN`, ends the run before any git call with the file, the line and
+  the fix. The lane goes back. Without a run token the line stays what it was: the machine's own
+  credential for the no-token fallback. Event: `workspace.token_shadowed`.
+- **`hermes talvan doctor`** warns about the same line, and counts it as a problem on a coding
+  seat (`lanes_dir` set), so it is seen before a run is lost.
+
+What to do: update and restart the seat when idle; run `hermes talvan doctor` on each seat machine.
 
 ## 0.11.0 — 2026-12-23
 
@@ -47,7 +144,6 @@ The coding seat: a lane, a branch and the run's GitHub token, so Patch does issu
   `TALVAN_WORKSPACE_HOST`, `TALVAN_THREAD_CONTINUE`). No behaviour change without them.
 
 What to do: update, set `lanes_dir` + `thread_continue`, restart the seat when idle.
-
 
 ## 0.9.0 — 2026-12-23
 
@@ -294,7 +390,6 @@ Making it usable without reading the README first.
 
 133 tests.
 
-
 ## 0.5.0 — 2026-12-11
 
 Owner approval is the ask gate.
@@ -403,3 +498,4 @@ with a Talvan account.
 - Manifest declares every setting the code reads; a test keeps the manifest,
   `talvan_linked.__version__` and the repo tag in step.
 - 91 tests; no network and no model required.
+
