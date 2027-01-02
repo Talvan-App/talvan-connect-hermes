@@ -323,6 +323,11 @@ workstation:
 - **Token**: the run's GitHub installation token goes to the turn as `TALVAN_GITHUB_TOKEN`
   (also `GH_TOKEN` / `GITHUB_TOKEN` for `gh`) plus a private askpass script, so plain
   `git push origin <branch>` and `gh pr create` work. It is never printed in the brief.
+  Never put a `GH_TOKEN` / `GITHUB_TOKEN` line in the seat profile's `.env`: Hermes loads that
+  file over the turn's environment, so the line would replace the run's token and every pull
+  request would be opened as you, who could then never approve it (ENG-228). The seat refuses
+  such a run before any git call and names the line to delete; `hermes talvan doctor` says the
+  same before a run is lost.
 - **Brief**: a `## Your repository and branch` section tells the model the repo, branch, work
   directory, token env names, and the one-PR rule (never merge).
 - **Workspace**: every heartbeat and the end carries `workspace` (`host`, `branch`, `worktree`,

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -15,10 +17,27 @@ from talvan_linked import workspace  # noqa: E402
 from talvan_linked.config import Settings  # noqa: E402
 from talvan_linked.hermes_turn import hermes_argv  # noqa: E402
 from talvan_linked import prompt as prompt_mod  # noqa: E402
+from test_owner_gate import GateCase  # noqa: E402  (the seat harness: mock Talvan, fake Hermes)
 
 
 def git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+
+
+def seed_origin(origin: Path) -> None:
+    """A bare origin with one commit on ``main``, as a lane's remote."""
+    subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+    subprocess.run(["git", "-C", str(origin), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+    seed = origin.parent / "seed"
+    subprocess.run(["git", "clone", "-q", str(origin), str(seed)], check=True)
+    for k, v in (("user.name", "Test"), ("user.email", "test@example.com")):
+        git(seed, "config", k, v)
+    (seed / "README.md").write_text("hello\n")
+    git(seed, "add", ".")
+    git(seed, "commit", "-q", "-m", "seed")
+    git(seed, "branch", "-M", "main")
+    git(seed, "push", "-q", "origin", "main")
+    shutil.rmtree(seed)
 
 
 class Workspace(unittest.TestCase):
@@ -298,6 +317,45 @@ class Workspace(unittest.TestCase):
                          "https://github.com/Talvan-App/mono/pull/3301")
         self.assertEqual(workspace.find_pr_url("nothing"), "")
 
+    def test_a_github_token_assignment_in_the_profile_env_is_a_shadow(self):
+        env = self.root / ".env"
+        env.write_text("# GH_TOKEN=commented out\nOPENAI_API_KEY=sk_x\n  export GITHUB_TOKEN=\"ghp_mine\"\n",
+                       encoding="utf-8")
+        self.assertEqual(workspace.shadowed_github_token(env), ("GITHUB_TOKEN", 3))
+        env.write_text("GH_TOKEN=\n", encoding="utf-8")
+        self.assertEqual(workspace.shadowed_github_token(env), ("GH_TOKEN", 1),
+                         "an empty value still replaces the run token, with nothing")
+        env.write_text("GITHUB_TOKEN_EXTRA=noise\n", encoding="utf-8")
+        self.assertIsNone(workspace.shadowed_github_token(env), "only the names the seat uses")
+        env.write_text("export TALVAN_GITHUB_TOKEN=ghp_mine\n", encoding="utf-8")
+        self.assertEqual(workspace.shadowed_github_token(env), ("TALVAN_GITHUB_TOKEN", 1),
+                         "the askpass script reads TALVAN_GITHUB_TOKEN for git pushes")
+        env.unlink()
+        self.assertIsNone(workspace.shadowed_github_token(env), "no .env, no shadow")
+
+    def test_the_profile_env_is_the_one_in_hermes_home(self):
+        self.assertEqual(workspace.profile_env_file({"HERMES_HOME": "/h/profiles/patch"}),
+                         Path("/h/profiles/patch/.env"))
+
+    def test_the_guard_refuses_only_a_run_that_has_a_token(self):
+        home = self.root / "home"
+        home.mkdir()
+        env_file = home / ".env"
+        env_file.write_text("TALVAN_RUNTIME_TOKEN=tvr_x\nGH_TOKEN=ghp_mine\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+            with self.assertRaises(workspace.TokenShadowed) as caught:
+                workspace.guard_run_token(self.github)
+            # No run token: the line is the machine's own credential for the fallback path.
+            workspace.guard_run_token({"branch_prefix": "seat/patch/"})
+            workspace.guard_run_token({"token": "  "})
+            env_file.write_text("TALVAN_RUNTIME_TOKEN=tvr_x\n", encoding="utf-8")
+            workspace.guard_run_token(self.github)
+        message = str(caught.exception)
+        self.assertIn(f"{env_file}:2", message)
+        self.assertIn("GH_TOKEN", message)
+        self.assertIn("Delete or comment out", message)
+        self.assertNotIn("ghp_mine", message, "the shadowing token is never repeated")
+
     def test_brief_names_the_repo_branch_and_rules(self):
         ctx = {
             "agent": {"name": "Patch", "handle": "patch"},
@@ -321,6 +379,87 @@ class Workspace(unittest.TestCase):
         self.assertEqual(argv[i + 1], "talvan-ags_1")
         self.assertIn("--create-if-missing", argv)
         self.assertNotIn("--continue", hermes_argv(settings, query_file="brief.md"))
+
+
+class TokenShadowThroughTheSeat(GateCase):
+    """A run token the profile's .env would replace stops the run before any turn (ENG-228)."""
+
+    def setUp(self):
+        super().setUp()
+        self.origin = self.home / "origin.git"
+        seed_origin(self.origin)
+        self.lanes = self.home / "lanes"
+        self.lanes.mkdir()
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.lanes / "lane1")], check=True)
+
+    def github(self) -> dict:
+        return {"repo": "Talvan-App/mono", "remote": str(self.origin), "token": "ghs_run_token",
+                "branch_prefix": "seat/fixer/"}
+
+    def test_a_shadowed_token_ends_the_run_with_the_line_to_delete(self):
+        (self.home / ".env").write_text("TALVAN_RUNTIME_TOKEN=tvr_x\nGH_TOKEN=ghp_mine\n",
+                                        encoding="utf-8")
+        self.mock.queue_session("ENG-228: open the pull request")
+        self.mock.contexts["ags_test"]["github"] = self.github()
+        self.answers("This must never be produced.")
+
+        self.seat(lanes_dir=str(self.lanes)).run_forever(once=True)
+
+        self.assertEqual(self.briefs(), "", "no turn ran, so no brief was written")
+        self.assertIn("agr_test", self.mock.ended)
+        error = self.mock.ended_bodies[-1].get("error") or ""
+        self.assertIn(f"{self.home / '.env'}:2", error)
+        self.assertIn("GH_TOKEN", error)
+        self.assertIn("Delete or comment out", error)
+        self.assertNotIn("ghp_mine", error)
+        lane = workspace.LanePool(str(self.lanes)).acquire()
+        self.assertIsNotNone(lane, "the lane went back to the pool")
+        if lane is not None:
+            lane.release()
+
+    def test_a_refused_run_whose_ending_fails_is_retried_with_the_reason(self):
+        # Graphify on PR 31: when the refusal's end call failed, neither ended_early nor finished
+        # was set and the finally closed the run with a plain end, as if it had answered.
+        (self.home / ".env").write_text("GH_TOKEN=ghp_mine\n", encoding="utf-8")
+        self.mock.queue_session("ENG-228: open the pull request")
+        self.mock.contexts["ags_test"]["github"] = self.github()
+        self.answers("This must never be produced.")
+        self.mock.end_failures = 1
+
+        self.seat(lanes_dir=str(self.lanes)).run_forever(once=True)
+
+        self.assertEqual(len(self.mock.ended_bodies), 2, "refused once, then retried")
+        for body in self.mock.ended_bodies:
+            self.assertIn("GH_TOKEN", body.get("error") or "", "every end carries the reason")
+        self.assertEqual(self.mock.session["state"], "failed")
+        self.assertEqual(self.briefs(), "")
+
+    def test_a_refused_run_whose_retry_fails_stays_open_never_answered(self):
+        (self.home / ".env").write_text("GH_TOKEN=ghp_mine\n", encoding="utf-8")
+        self.mock.queue_session("ENG-228: open the pull request")
+        self.mock.contexts["ags_test"]["github"] = self.github()
+        self.answers("This must never be produced.")
+        self.mock.end_failures = 2
+
+        self.seat(lanes_dir=str(self.lanes)).run_forever(once=True)
+
+        self.assertEqual(len(self.mock.ended_bodies), 2, "the finally retried with the reason")
+        for body in self.mock.ended_bodies:
+            self.assertIn("GH_TOKEN", body.get("error") or "",
+                          "a plain end here would read as answered")
+        self.assertNotIn(self.mock.session["state"], ("done", "answered"),
+                         "the run is left open for Talvan to fail it")
+
+    def test_without_a_run_token_the_env_line_is_the_machines_own_credential(self):
+        (self.home / ".env").write_text("GH_TOKEN=ghp_mine\n", encoding="utf-8")
+        self.mock.queue_session("ENG-228: work the branch")
+        self.answers("Pushed to the branch.")
+
+        self.seat(lanes_dir=str(self.lanes)).run_forever(once=True)
+
+        self.assertIn("## Your repository and branch (no run token)", self.briefs(),
+                      "the turn ran on the no-token fallback, as before")
+        self.assertNotIn("ghp_mine", self.briefs(), "the machine's token is never in the brief")
 
 
 if __name__ == "__main__":

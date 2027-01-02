@@ -16,7 +16,9 @@ seat's branch prefix. This module turns that into something a Hermes turn can ac
   is left untouched and :class:`RescueError` stops the run.
 - **The token.** Passed to the turn as ``TALVAN_GITHUB_TOKEN`` / ``GH_TOKEN`` / ``GITHUB_TOKEN``
   and through a small askpass script, so plain ``git push`` and ``gh pr create`` work without the
-  token ever appearing in the prompt, in a command line, or in the transcript.
+  token ever appearing in the prompt, in a command line, or in the transcript. Hermes loads the
+  profile's ``.env`` over that environment, so a GitHub token line there would replace the run's
+  own; such a run is refused before it starts (ENG-228, ``guard_run_token``).
 
 Nothing here posts to Talvan; the supervisor sends the returned workspace on heartbeats and end.
 """
@@ -52,6 +54,14 @@ class RescueError(WorkspaceError):
         self.commits = commits
         self.branch = branch
         self.target = target
+
+
+class TokenShadowed(WorkspaceError):
+    """The profile's ``.env`` sets a GitHub token, which Hermes loads over the run's own (ENG-228).
+
+    A ``WorkspaceError`` the caller must not run on from: the turn must not start, or its pull
+    requests would be opened as the person. The supervisor ends the run with this message.
+    """
 
 
 @dataclass
@@ -299,6 +309,62 @@ def git_env(github: dict, lanes_dir: Path) -> dict:
         env["GIT_ASKPASS"] = str(_askpass(lanes_dir))
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+_GITHUB_TOKEN_LINE = re.compile(r"^\s*(?:export\s+)?(GH_TOKEN|GITHUB_TOKEN|TALVAN_GITHUB_TOKEN)\s*=")
+
+
+def profile_env_file(env: Optional[dict] = None) -> Path:
+    """The one ``.env`` the Hermes turn loads: the one in its ``HERMES_HOME``.
+
+    Profiles are islands, so a named profile never reads the real home's ``.env``; checking more
+    files than Hermes loads would refuse a run over a token that was never going to be used.
+    """
+    env = os.environ if env is None else env
+    return Path(env.get("HERMES_HOME") or os.path.expanduser("~/.hermes")) / ".env"
+
+
+def shadowed_github_token(env_file: Path) -> Optional[tuple[str, int]]:
+    """The GitHub token assignment in ``env_file`` as ``(name, line)``, or None.
+
+    Hermes writes every key in the profile's ``.env`` over the environment it started with
+    (``hermes_cli.config.reload_env``: a deliberate ``.env`` edit beats a value inherited from the
+    parent shell), and its launch-only exceptions are a fixed list without GitHub tokens. So such
+    a line replaces the run's installation token inside the turn: ``gh pr create`` opens the pull
+    request as the person, and under a last-pusher approval rule they can never approve it
+    themselves (ENG-228). An empty value counts: it still replaces the run's token, with nothing.
+    A commented-out line is not an assignment. ``TALVAN_GITHUB_TOKEN`` counts too: the askpass
+    script reads it for git pushes.
+    """
+    try:
+        lines = env_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return None
+    for number, line in enumerate(lines, 1):
+        match = _GITHUB_TOKEN_LINE.match(line)
+        if match:
+            return match.group(1), number
+    return None
+
+
+def guard_run_token(github: dict) -> None:
+    """Refuse a run whose token the profile's ``.env`` would replace, naming the line to delete.
+
+    Only a run that has a token can be shadowed. Without one, a ``GH_TOKEN`` line in the ``.env``
+    is the machine's own credential, which the no-token fallback path relies on.
+    """
+    if not str((github or {}).get("token") or "").strip():
+        return
+    env_file = profile_env_file()
+    shadow = shadowed_github_token(env_file)
+    if shadow is None:
+        return
+    name, number = shadow
+    raise TokenShadowed(
+        f"This seat's profile .env sets {name} ({env_file}:{number}). Hermes loads that file over "
+        "the run's own GitHub token, so the pull request would be opened under your account, and "
+        f"you could never approve it. Delete or comment out that {name} line, then ask again."
+    )
 
 
 def _git(lane: Path, args: list[str], env: dict, timeout: int = 180) -> str:
