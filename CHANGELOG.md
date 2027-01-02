@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.3 — 2026-12-30
+
+The seat's note check now matches Talvan's fitted rule (ENG-276), so it stops refusing the reports
+seats actually write.
+
+- **Fitted limits**: an empty note, a sentence over 60 words, a paragraph over 300, a sentence of
+  5 words or more written over 3 times, or a summary over 4,000 characters is refused; identifiers
+  in the prose are allowed. The brief states the new numbers before the first try.
+- **An empty note is caught before posting**: a comment or finish with no summary is flagged as
+  the empty note Talvan refuses; clearing an issue's description is not a note and is left alone.
+- **Same counts as the server**: `notes.count` returns words, sentence, paragraph, repeats and
+  characters, pinned to the same totals for the 14 captured reports.
+
+What to do: update, then restart the seat when it is idle.
+
 ## 0.11.2 — 2026-12-28
 
 A resumed lane that holds commits only on this machine saves them before it starts again (ENG-117).
@@ -79,7 +94,6 @@ The coding seat: a lane, a branch and the run's GitHub token, so Patch does issu
   `TALVAN_WORKSPACE_HOST`, `TALVAN_THREAD_CONTINUE`). No behaviour change without them.
 
 What to do: update, set `lanes_dir` + `thread_continue`, restart the seat when idle.
-
 
 ## 0.9.0 — 2026-12-23
 
@@ -326,7 +340,6 @@ Making it usable without reading the README first.
 
 133 tests.
 
-
 ## 0.5.0 — 2026-12-11
 
 Owner approval is the ask gate.
@@ -435,3 +448,4 @@ with a Talvan account.
 - Manifest declares every setting the code reads; a test keeps the manifest,
   `talvan_linked.__version__` and the repo tag in step.
 - 91 tests; no network and no model required.
+
